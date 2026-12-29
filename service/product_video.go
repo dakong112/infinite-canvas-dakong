@@ -76,6 +76,10 @@ type ProductVideoShot struct {
 	Camera        string `json:"camera"`
 	Voiceover     string `json:"voiceover"`
 	Subtitle      string `json:"subtitle"`
+	ReferenceFileIDs []string `json:"referenceFileIds,omitempty"`
+	UploadedAudioFileID string `json:"uploadedAudioFileId,omitempty"`
+	UseKeyframe bool `json:"useKeyframe,omitempty"`
+	KeyframePrompt string `json:"keyframePrompt,omitempty"`
 	KeyframeJobID string `json:"keyframeJobId"`
 	VideoJobID    string `json:"videoJobId"`
 	AudioJobID    string `json:"audioJobId"`
@@ -84,6 +88,10 @@ type ProductVideoShot struct {
 
 // ProductVideo is the wizard state saved in generation_batches.context_json.
 type ProductVideo struct {
+	HeldFileIDs []string `json:"storageKeys,omitempty"`
+	FixedTemplate *model.FixedVideoTemplate `json:"fixedTemplate,omitempty"`
+	TemplateSlug string `json:"templateSlug,omitempty"`
+	Automatic bool `json:"automatic"`
 	Form         ProductVideoForm     `json:"form"`
 	Settings     ProductVideoSettings `json:"settings"`
 	Shots        []ProductVideoShot   `json:"shots"`
@@ -209,6 +217,7 @@ func UpdateProductVideo(ctx context.Context, user model.AuthUser, id string, inp
 	if err != nil {
 		return ProductVideoView{}, err
 	}
+	if video.FixedTemplate != nil { return ProductVideoView{}, errFixedVideoLocked }
 	if video.ScriptJobID != "" {
 		return ProductVideoView{}, errProductVideoBusy
 	}
@@ -226,10 +235,11 @@ func GenerateProductVideoScript(ctx context.Context, user model.AuthUser, id str
 	if err != nil {
 		return ProductVideoView{}, err
 	}
+	if video.FixedTemplate != nil { return ProductVideoView{}, errFixedVideoLocked }
 	if video.ScriptJobID != "" {
 		return ProductVideoView{}, errProductVideoBusy
 	}
-	setting, err := productVideoSetting()
+	setting, err := productVideoRunSetting(video)
 	if err != nil {
 		return ProductVideoView{}, err
 	}
@@ -249,10 +259,11 @@ func SaveProductVideoScript(ctx context.Context, user model.AuthUser, id string,
 	if err != nil {
 		return ProductVideoView{}, err
 	}
+	if video.FixedTemplate != nil { return ProductVideoView{}, errFixedVideoLocked }
 	if video.ScriptJobID != "" {
 		return ProductVideoView{}, errProductVideoBusy
 	}
-	setting, err := productVideoSetting()
+	setting, err := productVideoRunSetting(video)
 	if err != nil {
 		return ProductVideoView{}, err
 	}
@@ -297,6 +308,22 @@ func SaveProductVideoScript(ctx context.Context, user model.AuthUser, id string,
 // GenerateProductVideoShots queues the keyframe (or, without a keyframe model, the video) and the
 // voiceover of the given shots; an empty list means every shot without a finished or running clip.
 func GenerateProductVideoShots(ctx context.Context, user model.AuthUser, id string, shotIDs []string) (ProductVideoView, error) {
+	return generateProductVideoShots(ctx, user, id, shotIDs, false)
+}
+
+func generateProductVideoShots(ctx context.Context, user model.AuthUser, id string, shotIDs []string, allowFixed bool) (ProductVideoView, error) {
+	if !allowFixed {
+		// Fixed runs are advanced only by their background worker; the editable wizard endpoint must not
+		// create replacement jobs for a fixed shot.
+		if batch, _, _, err := loadProductVideo(SpaceOwner(user), id); err != nil {
+			return ProductVideoView{}, err
+		} else {
+			var saved ProductVideo
+			if err := json.Unmarshal([]byte(batch.ContextJSON), &saved); err == nil && saved.FixedTemplate != nil {
+				return ProductVideoView{}, errFixedVideoLocked
+			}
+		}
+	}
 	batch, video, created, err := openProductVideo(ctx, user, id)
 	if err != nil {
 		return ProductVideoView{}, err
@@ -307,7 +334,7 @@ func GenerateProductVideoShots(ctx context.Context, user model.AuthUser, id stri
 	if len(video.Shots) == 0 {
 		return ProductVideoView{}, safeMessageError{message: "请先生成分镜脚本"}
 	}
-	setting, err := productVideoSetting()
+	setting, err := productVideoRunSetting(video)
 	if err != nil {
 		return ProductVideoView{}, err
 	}
@@ -368,6 +395,7 @@ func ComposeProductVideo(ctx context.Context, user model.AuthUser, id string) (P
 			return ProductVideoView{}, safeMessageError{message: fmt.Sprintf("第 %d 镜视频尚未生成完成", index+1)}
 		}
 		item := ComposeShot{VideoFileID: clip.OutputFileID, Seconds: float64(shot.Seconds), Subtitle: shot.Subtitle}
+		if shot.UploadedAudioFileID != "" { item.AudioFileID = shot.UploadedAudioFileID; inputs = append(inputs, shot.UploadedAudioFileID) }
 		if shot.AudioJobID != "" {
 			audio := byID[shot.AudioJobID]
 			if audio.Status != model.GenerationStatusSucceeded || audio.OutputFileID == "" {
@@ -420,17 +448,25 @@ func ListProductVideos(owner string) ([]ProductVideoSummary, error) {
 func queueProductVideoShot(ctx context.Context, user model.AuthUser, batch model.GenerationBatch, video ProductVideo, index int, setting model.PublicVideoSetting) ([]model.GenerationJob, error) {
 	shot := &video.Shots[index]
 	ratio := productVideoRatios[video.Settings.Ratio]
+	references := video.Form.ProductFileIDs
+	if video.FixedTemplate != nil {
+		references = shot.ReferenceFileIDs
+		if !shot.UseKeyframe { setting.KeyframeModel = "" }
+		if shot.UseKeyframe && setting.KeyframeModel == "" { return nil, fixedVideoError("管理员尚未配置关键帧模型") }
+	}
+	if len(references) == 0 { return nil, fixedVideoError("镜头缺少参考图片") }
 	var items []GenerationJobInput
 	if setting.KeyframeModel != "" {
 		prompt := renderPromptTemplate(productVideoKeyframePrompt, map[string]string{"index": strconv.Itoa(index + 1), "scene": shot.Scene, "ratio": video.Settings.Ratio})
+		if video.FixedTemplate != nil { prompt = firstNonEmpty(shot.KeyframePrompt, shot.Scene) }
 		items = append(items, GenerationJobInput{
 			Kind: model.GenerationKindImage, Endpoint: "/images/edits", Feature: FeatureKeyframe,
-			Request: map[string]any{"prompt": prompt, "size": ratio.Image}, InputFileIDs: video.Form.ProductFileIDs, Prompt: prompt, SlotKind: "keyframe",
+			Request: map[string]any{"prompt": prompt, "size": ratio.Image}, InputFileIDs: references, Prompt: prompt, SlotKind: "keyframe",
 		})
 	} else {
-		items = append(items, productVideoClipInput(video, *shot, video.Form.ProductFileIDs[0]))
+		items = append(items, productVideoClipInput(video, *shot, references[0]))
 	}
-	withAudio := video.Settings.Voice != "" && shot.Voiceover != "" && setting.TTSModel != ""
+	withAudio := shot.UploadedAudioFileID == "" && video.Settings.Voice != "" && shot.Voiceover != "" && setting.TTSModel != ""
 	if withAudio {
 		items = append(items, GenerationJobInput{
 			Kind: model.GenerationKindAudio, Endpoint: "/audio/speech", Feature: FeatureTTS,
@@ -466,6 +502,7 @@ func productVideoClipInput(video ProductVideo, shot ProductVideoShot, frameFileI
 // advanceProductVideo applies finished jobs; video jobs it builds are returned unsaved so the caller
 // persists them only after winning the version check.
 func advanceProductVideo(ctx context.Context, user model.AuthUser, batch model.GenerationBatch, video *ProductVideo, jobs []model.GenerationJob) ([]model.GenerationJob, bool) {
+	if video.FixedTemplate != nil && !video.Automatic { return nil, false }
 	byID := generationJobsByID(jobs)
 	changed := false
 	if job, found := byID[video.ScriptJobID]; video.ScriptJobID != "" && (!found || !generationJobActive(job.Status)) {
@@ -499,7 +536,7 @@ func advanceProductVideo(ctx context.Context, user model.AuthUser, batch model.G
 		if !found || shot.VideoJobID != "" || shot.Error != "" || keyframe.Status != model.GenerationStatusSucceeded {
 			continue
 		}
-		_, err := productVideoSetting()
+		_, err := productVideoRunSetting(*video)
 		var next []model.GenerationJob
 		if err == nil {
 			next, err = buildGenerationJobs(ctx, user, batch, []GenerationJobInput{productVideoClipInput(*video, *shot, keyframe.OutputFileID)})
@@ -575,15 +612,12 @@ func commitProductVideo(batch model.GenerationBatch, video ProductVideo, jobs []
 	if err != nil {
 		return err
 	}
-	ok, err := repository.UpdateGenerationBatchContext(batch.UserID, batch.ID, batch.Version, string(raw))
+	ok, err := repository.CommitVideoBatch(batch, string(raw), video.Automatic, jobs)
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return errProductVideoChanged
-	}
-	if err := repository.CreateGenerationJobs(jobs); err != nil {
-		return err
 	}
 	if len(jobs) > 0 {
 		WakeGenerationWorker()
@@ -592,6 +626,7 @@ func commitProductVideo(batch model.GenerationBatch, video ProductVideo, jobs []
 }
 
 func productVideoView(batch model.GenerationBatch, video ProductVideo, jobs []model.GenerationJob) ProductVideoView {
+	if video.FixedTemplate != nil { public := *video.FixedTemplate; public.Canvas, public.Shots = nil, nil; video.FixedTemplate = &public }
 	return ProductVideoView{ID: batch.ID, Title: batch.Title, CreatedAt: batch.CreatedAt, ProductVideo: video, Jobs: jobs}
 }
 

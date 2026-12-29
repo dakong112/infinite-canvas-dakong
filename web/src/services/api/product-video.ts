@@ -43,6 +43,7 @@ export const saveProductVideoScript = (token: string, id: string, shots: Storybo
 export const generateProductVideoShot = (token: string, id: string, shotId: string) => apiPost<ProductVideoView>(path(id, `/shots/${encodeURIComponent(shotId)}/generate`), {}, token);
 export const generateAllProductVideoShots = (token: string, id: string) => apiPost<ProductVideoView>(path(id, "/generate-all"), {}, token);
 export const composeProductVideo = (token: string, id: string) => apiPost<ProductVideoView>(path(id, "/compose"), {}, token);
+export const resumeFixedVideoRun = (token: string, id: string) => apiPost<ProductVideoView>(path(id, "/resume"), {}, token);
 
 /** A background music library track (public file; url needs no signature). */
 export type BgmTrack = { fileId: string; name: string; tags: string[] | null; durationSec: number; url: string };

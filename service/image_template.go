@@ -96,6 +96,11 @@ func publishedImageTemplate(slug string) (model.ImageTemplate, error) {
 // publicImageTemplate hides the prompt and shows the model the run will use, for price estimates.
 func publicImageTemplate(item model.ImageTemplate, imageModel string) model.ImageTemplate {
 	item.Prompt = ""
+	if item.FixedVideo != nil {
+		definition := *item.FixedVideo
+		definition.Canvas, definition.Shots = nil, nil
+		item.FixedVideo = &definition
+	}
 	item.Model = firstNonEmpty(item.Model, imageModel)
 	return item
 }
@@ -261,7 +266,7 @@ func normalizeImageTemplate(item *model.ImageTemplate) error {
 	case model.ImageTemplateKindVideo:
 		return normalizeVideoTemplate(item)
 	case model.ImageTemplateKindImage:
-		item.VideoDefaults = nil
+		item.VideoDefaults, item.FixedVideo = nil, nil
 	default:
 		return safeMessageError{message: "模板类型无效"}
 	}
@@ -350,6 +355,11 @@ func normalizeVideoTemplate(item *model.ImageTemplate) error {
 	if !slices.Contains(videoTemplateCategories, item.Category) {
 		return safeMessageError{message: "分类无效"}
 	}
+	if item.FixedVideo != nil {
+		if err := normalizeFixedVideo(item.FixedVideo); err != nil { return err }
+		item.VideoDefaults = nil
+		return normalizeVideoTemplateExamples(item)
+	}
 	video := item.VideoDefaults
 	if video == nil {
 		video = &model.VideoTemplateDefaults{}
@@ -390,6 +400,11 @@ func normalizeVideoTemplate(item *model.ImageTemplate) error {
 	if video.Shots == nil {
 		video.Shots = []model.VideoTemplateShot{}
 	}
+	item.VideoDefaults = video
+	return normalizeVideoTemplateExamples(item)
+}
+
+func normalizeVideoTemplateExamples(item *model.ImageTemplate) error {
 	if len(item.Examples) > templateMaxExamples {
 		return safeMessageError{message: fmt.Sprintf("示例最多 %d 个", templateMaxExamples)}
 	}
@@ -404,7 +419,6 @@ func normalizeVideoTemplate(item *model.ImageTemplate) error {
 		}
 		examples = append(examples, example)
 	}
-	item.VideoDefaults = video
 	item.Prompt, item.PromptPlaceholder, item.PromptRequired, item.Model = "", "", false, ""
 	item.Inputs, item.Ratios, item.Resolutions, item.Examples = []model.ImageTemplateInput{}, []string{}, []string{}, examples
 	item.FeeCredits, item.MemberFree = 0, false

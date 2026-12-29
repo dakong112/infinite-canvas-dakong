@@ -119,7 +119,7 @@ func mediaTx(owner string, write func(*gorm.DB, map[string]string) error, media 
 					for _, child := range x { visit(child, field) }
 				case string:
 					switch field {
-					case "fileId", "fileIds", "productFileIds", "referenceFileId", "skuFileId", "bgmFileId":
+					case "fileId", "fileIds", "productFileIds", "referenceFileId", "referenceFileIds", "uploadedAudioFileId", "storageKeys", "skuFileId", "bgmFileId":
 						x = "server:" + x
 					case "storageKey", "coverStorageKey", "references", "url", "urls", "dataUrl", "coverUrl", "imageUrl", "imageUrls", "videoUrl", "audioUrl", "image_url", "image_urls", "video_url", "audio_url", "firstFrame", "lastFrame", "videoReferences", "audioReferences", "thumbnails":
 					default: return

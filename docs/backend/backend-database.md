@@ -388,7 +388,8 @@ Bridge 持久化请求队列表。普通执行请求由服务端按设备分配�
 | `space_id` | string(32) | 所属空间：空字符串为个人空间，`team:<团队ID>` 为团队空间；非空默认 `''`，普通索引 |
 | `source` | string | 来源：`image`（图片工作台/通用接口）、`ecommerce-set`（商品套图）、`ecommerce-tool`（电商工具）、`template`（模板应用）、`template-example`（管理员模板示例生成，不收模板费，可用任一管理员上传的文件作输入）、`product-video`（带货视频） |
 | `title` | string | 批次标题，默认取第一个任务的提示词 |
-| `context_json` | 大文本 | 商品套图 / 详情图的流程状态：表单、槽位（SKU 最多 5 个；每个槽位的当前任务 `previewJobId`/`finalJobId` 与全部版本 `previewJobIds`/`finalJobIds`）、识图结果、各槽位方案、待处理的 AI 任务；其他来源为空 |
+| `context_json` | 大文本 | 商品套图 / 详情图的流程状态；固定视频模板实例还保存固定分镜快照、用户输入绑定和运行状态 |
+| `automatic` | boolean | 固定视频模板后台推进标记；关键帧、视频和合成完成后关闭，默认 `false` |
 | `version` | number | 乐观锁版本号，非空默认 0；每次写入 `context_json` 加 1，并发请求以版本号判定，避免重复入队 |
 | `created_at` | datetime | 创建时间（UTC） |
 
@@ -445,7 +446,7 @@ Bridge 持久化请求队列表。普通执行请求由服务端按设备分配�
 
 ### image_templates
 
-模板库。`kind=image` 为图片应用：管理员维护系统提示词与输入组，用户上传图片并补充提示词后按模板生成；`kind=video` 为视频模板：只保存 `video_defaults`，"使用"时预填带货视频向导，不能按图片模板生成。公开接口只返回已发布模板且不返回 `prompt`，`GET /api/templates?kind=video` 返回视频模板（不传 `kind` 时只返回图片模板）。启动时表为空则写入 12 个 `draft` 图片模板，没有视频模板时写入 8 个 `draft` 视频模板。
+模板库。`kind=image` 为图片应用；传统 `kind=video` 模板只保存 `video_defaults` 并预填带货视频向导；固定视频模板额外保存 `fixed_video`，由画布编译固定输入、镜头绑定和执行规格，用户不能改写分镜。公开接口只返回已发布模板且不返回画布快照、私有提示词或任务凭据。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -464,7 +465,8 @@ Bridge 持久化请求队列表。普通执行请求由服务端按设备分配�
 | `member_free` | boolean | 会员免模板费 |
 | `examples` | JSON | `[{inputs:[url], output, prompt}]`；视频模板为示例视频 `[{video, poster, duration}]`（保存时公开） |
 | `credit` | string(300) | 示例来源署名，模板应用页显示为「示例来源：…」 |
-| `video_defaults` | JSON | 仅视频模板：`{duration, ratio, style, name, intro, sellingPoints, shots:[{seconds,scene,camera,voiceover,subtitle}]}`；时长 15/30/45/60，比例 9:16/16:9/1:1，风格不含 `custom`，分镜 ≤20 个、每镜 2–15 秒、总时长不超过 `duration`。视频模板的提示词、输入组、比例、分辨率与模板费保存时清空，示例只保留示例视频 |
+| `video_defaults` | JSON | 传统视频模板的预填分镜 |
+| `fixed_video` | JSON | 固定视频模板：输入字段、固定镜头、图片 / 音频绑定、比例 / 分辨率 / 时长及受限画布快照；运行实例复制快照后按后台队列执行，不调用 AI 改写分镜 |
 | `status` | string(16) | `draft` / `published` |
 | `sort` / `created_at` / `updated_at` | number / datetime | 排序 / 创建 / 更新时间 |
 

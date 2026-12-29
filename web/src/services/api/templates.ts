@@ -4,7 +4,11 @@ import type { GenerationJob } from "@/services/api/jobs";
 export type ImageTemplateCategory = "ecommerce" | "creative";
 export type VideoTemplateCategory = "video-unboxing" | "video-local" | "video-service" | "video-promo" | "video-creative";
 export type TemplateKind = "image" | "video";
-export type VideoTemplateShot = { seconds: number; scene: string; camera: string; voiceover: string; subtitle: string };
+export type FixedVideoInput = { key: string; label: string; type: "image" | "audio" | "text"; required: boolean; count: number; maxLength: number; audioRole?: "bgm" | "voiceover" };
+export type FixedVideoShot = { seconds: number; scene: string; camera: string; voiceover: string; subtitle: string; imageKeys: string[]; audioKey?: string; keyframe: boolean };
+export type FixedVideoTemplate = { inputs: FixedVideoInput[]; shots: FixedVideoShot[]; ratio: string; resolution: string; voice: string; subtitles: boolean; shotCount: number; duration: number; canvas?: { nodes: unknown[]; connections: unknown[] } };
+export type FixedVideoRunInput = { files: Record<string, string[]>; texts: Record<string, string> };
+export type FixedVideoRunResponse = { id: string; title: string; fixedTemplate?: FixedVideoTemplate; shots: Array<{ id: string; seconds: number; scene: string; camera: string; voiceover: string; subtitle: string; videoJobId?: string; audioJobId?: string }>; composeJobId?: string; jobs?: GenerationJob[]; notice?: string };
 /** Prefill of the product video wizard (video templates only). */
 export type VideoTemplateDefaults = { duration: number; ratio: string; style: string; name: string; intro: string; sellingPoints: string; shots: VideoTemplateShot[] };
 export type ImageTemplateSummary = {
@@ -15,6 +19,7 @@ export type ImageTemplateSummary = {
     category: ImageTemplateCategory | VideoTemplateCategory;
     coverUrl: string;
     videoDefaults?: VideoTemplateDefaults;
+    fixedVideo?: FixedVideoTemplate;
     /** Video templates: example clips ({ video, poster, duration }); the public list returns them too. */
     examples?: ImageTemplateExample[];
     credit?: string;
@@ -49,6 +54,9 @@ export const fetchTemplates = (category: ImageTemplateCategory | "", kind: Templ
 export const fetchTemplate = (slug: string) => apiGet<ImageTemplate>(`/api/templates/${encodeURIComponent(slug)}`);
 export const generateWithTemplate = (token: string, slug: string, input: TemplateGenerateInput) =>
     apiPost<{ batchId: string; jobs: GenerationJob[] }>(`/api/v1/templates/${encodeURIComponent(slug)}/generate`, input, token);
+
+export const generateFixedVideoTemplate = (token: string, slug: string, input: FixedVideoRunInput) =>
+    apiPost<FixedVideoRunResponse>(`/api/v1/templates/${encodeURIComponent(slug)}/video-runs`, input, token);
 
 export const fetchAdminTemplates = (token: string) => apiGet<ImageTemplate[]>("/api/admin/templates", undefined, token);
 export const saveAdminTemplate = (token: string, item: Partial<ImageTemplate>) =>

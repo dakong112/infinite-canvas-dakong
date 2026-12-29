@@ -75,6 +75,7 @@ type ImageTemplate struct {
 	MemberFree        bool                   `json:"memberFree"`
 	Examples          []ImageTemplateExample `json:"examples" gorm:"serializer:json"`
 	Credit            string                 `json:"credit" gorm:"size:300"`
+	FixedVideo        *FixedVideoTemplate     `json:"fixedVideo,omitempty" gorm:"serializer:json"`
 	VideoDefaults     *VideoTemplateDefaults `json:"videoDefaults,omitempty" gorm:"serializer:json"`
 	Status            string                 `json:"status" gorm:"size:16;index"`
 	Sort              int                    `json:"sort"`

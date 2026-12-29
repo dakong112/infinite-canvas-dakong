@@ -39,6 +39,11 @@ export const newVideoTemplate: Partial<ImageTemplate> = {
 const options = (labels: Record<string, string>) => Object.entries(labels).map(([value, label]) => ({ value, label }));
 
 /** Wizard prefill of a video template: product copy, settings and an optional storyboard. */
+function FixedVideoSummary({ definition }: { definition?: ImageTemplate["fixedVideo"] }) {
+    if (!definition) return null;
+    return <Alert type="info" showIcon message="固定画布视频模板" description={`已固定 ${definition.shotCount} 个镜头、${definition.duration} 秒；输入项 ${definition.inputs.length} 个。请回到画布编辑镜头、连线与输入节点。用户端不能修改分镜。`} />;
+}
+
 function VideoDefaultsFields() {
     return (
         <>
@@ -220,7 +225,8 @@ export function TemplateEditor({ item, saving, onSave, onClose }: { item: Partia
     const canPublish = useUserStore((state) => hasPermission(state.user, PERMISSIONS.templatePublish));
     const money = useMoney();
     const locked = !canWrite || (item?.status === "published" && !canPublish);
-    const preview = slug ? (isVideo ? `/video/product?template=${encodeURIComponent(slug)}` : `/image/app/${encodeURIComponent(slug)}`) : "";
+    const isFixedVideo = isVideo && Boolean(item?.fixedVideo);
+    const preview = slug ? (isFixedVideo ? `/video/app/${encodeURIComponent(slug)}` : isVideo ? `/video/product?template=${encodeURIComponent(slug)}` : `/image/app/${encodeURIComponent(slug)}`) : "";
 
     return (
         <Modal
@@ -283,7 +289,7 @@ export function TemplateEditor({ item, saving, onSave, onClose }: { item: Partia
                 </Row>
 
                 {isVideo ? (
-                    <VideoDefaultsFields />
+                    isFixedVideo ? <FixedVideoSummary definition={item?.fixedVideo} /> : <VideoDefaultsFields />
                 ) : (
                     <>
                     <Typography.Text strong>输入图片组</Typography.Text>

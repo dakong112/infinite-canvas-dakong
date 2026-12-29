@@ -9,6 +9,8 @@ import { saveAs } from "file-saver";
 
 import { stopCanvasTask } from "@/services/api/canvas-tasks";
 import { createCanvasImageTask, pollCanvasImageTaskStatus, requestImageQuestion, type CanvasImageTask } from "@/services/api/image";
+import { saveAdminTemplate } from "@/services/api/templates";
+import { fixedVideoTemplateFromCanvas } from "../utils/video-template";
 import { createCanvasAudioTask, pollCanvasAudioTaskStatus, type CanvasAudioTask } from "@/services/api/audio";
 import { createVideoGenerationTask, pollVideoGenerationTaskStatus, VIDEO_POLL_INTERVAL_MS, type VideoResponse } from "@/services/api/video";
 import { isUCloudAudioConfig } from "@/services/api/ucloud";
@@ -4796,6 +4798,19 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
     );
 
     if (!projectLoaded) return <CanvasRefreshShell />;
+    const publishFixedVideoTemplate = async () => {
+        const token = useUserStore.getState().token;
+        if (!token) return message.error("请先登录");
+        const title = window.prompt("固定视频模板名称", currentProject?.title || "固定视频模板");
+        if (!title?.trim()) return;
+        const slug = window.prompt("模板标识（小写字母、数字和 -）", `video-${Date.now()}`);
+        if (!slug?.trim()) return;
+        try {
+            await saveAdminTemplate(token, { title: title.trim(), slug: slug.trim(), kind: "video", category: "video-creative", status: "draft", fixedVideo: fixedVideoTemplateFromCanvas(nodes, connections) });
+            message.success("固定视频模板已保存为草稿");
+        } catch (error) { message.error(error instanceof Error ? error.message : "保存模板失败"); }
+    };
+
     return (
         <main
             className="flex h-full min-h-0 overflow-hidden"
@@ -4843,6 +4858,7 @@ function InfiniteCanvasPage({ projectId }: { projectId: string }) {
                     onImportImage={() => handleUploadRequest()}
                     onUndo={undoCanvas}
                     onRedo={redoCanvas}
+                    onPublishFixedVideoTemplate={() => void publishFixedVideoTemplate()}
                     assistantCollapsed={!agentPanel.open}
                     onExpandAssistant={() => {
                         setAssistantMounted(true);
@@ -5504,6 +5520,7 @@ function CanvasTopBar({
     onImportImage,
     onUndo,
     onRedo,
+    onPublishFixedVideoTemplate,
     assistantCollapsed,
     onExpandAssistant,
 }: {
@@ -5525,6 +5542,7 @@ function CanvasTopBar({
     onImportImage: () => void;
     onUndo: () => void;
     onRedo: () => void;
+    onPublishFixedVideoTemplate: () => void;
     assistantCollapsed: boolean;
     onExpandAssistant: () => void;
 }) {
@@ -5571,6 +5589,8 @@ function CanvasTopBar({
                                 { key: "delete", danger: true, icon: <Trash2 className="size-4" />, label: "删除当前画布", onClick: onDeleteProject },
                                 { type: "divider" },
                                 { key: "import", icon: <Upload className="size-4" />, label: "导入素材", onClick: onImportImage },
+                                { type: "divider" },
+                                { key: "template", icon: <Video className="size-4" />, label: "保存为固定视频模板", onClick: onPublishFixedVideoTemplate },
                                 { type: "divider" },
                                 { key: "undo", disabled: !canUndo, icon: <Undo2 className="size-4" />, label: <MenuLabel text="撤销" shortcut="⌘ Z" />, onClick: onUndo },
                                 { key: "redo", disabled: !canRedo, icon: <Redo2 className="size-4" />, label: <MenuLabel text="重做" shortcut="⌘ ⇧ Z / ⌘ Y" />, onClick: onRedo },

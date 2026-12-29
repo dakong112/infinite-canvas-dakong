@@ -39,6 +39,7 @@ type GenerationBatch struct {
 	SpaceID     string    `json:"spaceId" gorm:"size:32;not null;default:'';index"` // "" personal, else "team:<id>"
 	Source      string    `json:"source" gorm:"size:32"`
 	Title       string    `json:"title" gorm:"size:200"`
+	Automatic   bool      `json:"-" gorm:"not null;default:false;index"`
 	ContextJSON string    `json:"-" gorm:"size:134217728"`
 	Version     int       `json:"-" gorm:"not null;default:0"`
 	CreatedAt   time.Time `json:"createdAt"`

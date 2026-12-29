@@ -162,6 +162,10 @@ function ProductVideoWizard() {
     }, [videoSetting?.ttsModel]);
 
     const applyTemplate = (template: ImageTemplateSummary) => {
+        if (template.fixedVideo) {
+            router.push(`/video/app/${encodeURIComponent(template.slug)}`);
+            return;
+        }
         if (!template.videoDefaults) return;
         const prefill = templatePrefill(template.videoDefaults, settings, maxShotSeconds);
         router.replace("?");

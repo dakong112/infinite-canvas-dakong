@@ -87,6 +87,32 @@ func ListUserGenerationBatches(owner string, source string, limit int) ([]model.
 	return batches, err
 }
 
+// CommitVideoBatch keeps the optimistic state update, its jobs and file references atomic.
+func CommitVideoBatch(batch model.GenerationBatch, raw string, automatic bool, jobs []model.GenerationJob) (bool, error) {
+	updated := false
+	err := mediaTx("", func(tx *gorm.DB, refs map[string]string) error {
+		result := tx.Model(&model.GenerationBatch{}).Where("id = ? AND user_id = ? AND version = ?", batch.ID, batch.UserID, batch.Version).
+			Updates(map[string]any{"context_json": raw, "version": batch.Version + 1, "automatic": automatic})
+		if result.Error != nil { return result.Error }
+		updated = result.RowsAffected == 1
+		if !updated { return nil }
+		refs["batch:"+batch.ID] = raw
+		if len(jobs) == 0 { return nil }
+		if err := tx.Create(&jobs).Error; err != nil { return err }
+		for _, job := range jobs { holdGenerationMedia(refs, job) }
+		return nil
+	})
+	return updated && err == nil, err
+}
+
+func ListAutomaticVideoBatches(limit int) ([]model.GenerationBatch, error) {
+	db, err := DB()
+	if err != nil { return nil, err }
+	var batches []model.GenerationBatch
+	err = db.Where("automatic = ? AND source = ?", true, model.GenerationSourceProductVideo).Order("created_at ASC").Limit(limit).Find(&batches).Error
+	return batches, err
+}
+
 // GenerationClaimExclusion lists users that must not get another job right now, so a user at their
 // concurrency cap with a long queue cannot fill the scan window and starve everyone else.
 type GenerationClaimExclusion struct {

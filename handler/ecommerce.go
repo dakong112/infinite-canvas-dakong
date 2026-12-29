@@ -201,6 +201,12 @@ func GenerateProductVideoShots(w http.ResponseWriter, r *http.Request, id string
 	})
 }
 
+func ResumeFixedVideoRun(w http.ResponseWriter, r *http.Request, id string) {
+	respondEcommerce(w, r, func(user model.AuthUser) (any, error) {
+		return service.ResumeFixedVideoRun(r.Context(), user, id)
+	})
+}
+
 func ComposeProductVideo(w http.ResponseWriter, r *http.Request, id string) {
 	respondEcommerce(w, r, func(user model.AuthUser) (any, error) {
 		return service.ComposeProductVideo(r.Context(), user, id)

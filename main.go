@@ -47,6 +47,7 @@ func main() {
 	service.StartAILogCleanupScheduler()
 	service.StartWorksCleanupScheduler()
 	handler.StartVideoTaskPoller()
+	service.StartFixedVideoTemplateWorker()
 	handler.StartGenerationWorker()
 	go service.RunStorageDeletes()
 	service.WakeComfyBridgePoller()
