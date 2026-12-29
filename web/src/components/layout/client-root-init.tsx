@@ -46,6 +46,9 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
     useEffect(() => {
         if (!isLoginPage) void hydrateUser();
     }, [hydrateUser, isLoginPage]);
+    useEffect(() => {
+        if (!isLoginPage) void useChannelTranslationStore.getState().load(user?.id || "guest");
+    }, [isLoginPage, user?.id]);
 
     // Visitors signed in at new-api are signed in here too, whatever page they open (the login page runs its own check).
     const isReady = useUserStore((state) => state.isReady);

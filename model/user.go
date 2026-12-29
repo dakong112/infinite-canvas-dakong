@@ -20,29 +20,29 @@ const (
 // User 系统用户。
 type User struct {
 	ID                   string     `json:"id" gorm:"primaryKey"`
-	Username             string     `json:"username" gorm:"uniqueIndex"`
-	Password             string     `json:"password,omitempty"`
-	Email                string     `json:"email"`
-	DisplayName          string     `json:"displayName"`
+	Username             string     `json:"username" gorm:"size:64;uniqueIndex"`
+	Password             string     `json:"password,omitempty" gorm:"size:60"`
+	Email                string     `json:"email" gorm:"size:254"`
+	DisplayName          string     `json:"displayName" gorm:"size:191"`
 	AvatarURL            string     `json:"avatarUrl"`
-	Role                 UserRole   `json:"role"`
+	Role                 UserRole   `json:"role" gorm:"size:32"`
 	Credits              float64    `json:"credits" gorm:"type:decimal(20,2)"`
-	AffCode              string     `json:"affCode" gorm:"uniqueIndex"`
+	AffCode              string     `json:"affCode" gorm:"size:32;uniqueIndex"`
 	AffCount             int        `json:"affCount"`
 	InviterID            string     `json:"inviterId"`
-	GithubID             string     `json:"githubId"`
+	GithubID             string     `json:"githubId" gorm:"size:191"`
 	LinuxDoID            string     `json:"linuxDoId" gorm:"index"`
-	WechatID             string     `json:"wechatId"`
+	WechatID             string     `json:"wechatId" gorm:"size:191"`
 	NewapiID             string     `json:"newapiId" gorm:"index"`
 	// Write via struct Save/Updates only: map-based Update/Updates bypass serializer:secret and would store plaintext.
 	NewapiAPIKey         string     `json:"-" gorm:"serializer:secret"`
 	NewapiAccessToken    string     `json:"-" gorm:"serializer:secret"`
 	NewapiTokenExpiresAt int64      `json:"-"`
-	Status               UserStatus `json:"status"`
-	LastLoginAt          string     `json:"lastLoginAt"`
+	Status               UserStatus `json:"status" gorm:"size:32"`
+	LastLoginAt          string     `json:"lastLoginAt" gorm:"size:64"`
 	Extra                string     `json:"extra" gorm:"type:text"`
-	CreatedAt            string     `json:"createdAt"`
-	UpdatedAt            string     `json:"updatedAt"`
+	CreatedAt            string     `json:"createdAt" gorm:"size:64"`
+	UpdatedAt            string     `json:"updatedAt" gorm:"size:64"`
 	Permissions          []string   `json:"permissions" gorm:"type:text;serializer:json"` // canvas.* codes from new-api (SSO users)
 	PermissionsAt        int64      `json:"-"`                                            // unix time Permissions were fetched
 	CurrentTeamID        int        `json:"-" gorm:"not null;default:0"`                  // team whose space the user works in; 0 = personal
@@ -130,13 +130,13 @@ const (
 type CreditLog struct {
 	ID        string        `json:"id" gorm:"primaryKey"`
 	UserID    string        `json:"userId" gorm:"index"`
-	Type      CreditLogType `json:"type"`
+	Type      CreditLogType `json:"type" gorm:"size:32"`
 	Amount    float64       `json:"amount" gorm:"type:decimal(20,2)"`
 	Balance   float64       `json:"balance" gorm:"type:decimal(20,2)"`
-	RelatedID string        `json:"relatedId"`
+	RelatedID string        `json:"relatedId" gorm:"size:191"`
 	Remark    string        `json:"remark"`
 	Extra     string        `json:"extra" gorm:"type:text"`
-	CreatedAt string        `json:"createdAt"`
+	CreatedAt string        `json:"createdAt" gorm:"size:64;index"`
 
 	UserDisplayName string `json:"userDisplayName" gorm:"->;-:migration"`
 }
@@ -154,5 +154,5 @@ type NewapiGroupKey struct {
 	UserID    string `json:"-" gorm:"size:64;uniqueIndex:idx_newapi_group_keys_user_group,priority:1"`
 	GroupName string `json:"-" gorm:"size:64;uniqueIndex:idx_newapi_group_keys_user_group,priority:2"`
 	APIKey    string `json:"-" gorm:"serializer:secret"`
-	CreatedAt string `json:"-"`
+	CreatedAt string `json:"-" gorm:"size:64"`
 }

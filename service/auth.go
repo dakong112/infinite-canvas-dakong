@@ -515,11 +515,9 @@ func newAffCode() string {
 }
 
 func normalizeUserDefaults(user *model.User) {
+	if user.AffCode == "" { user.AffCode = newAffCode() }
 	if user.Status == "" {
 		user.Status = model.UserStatusActive
-	}
-	if user.AffCode == "" {
-		user.AffCode = newAffCode()
 	}
 }
 

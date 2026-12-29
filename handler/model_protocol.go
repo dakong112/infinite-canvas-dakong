@@ -2,13 +2,17 @@ package handler
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"maps"
+	"math"
 	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/tigerowo/infinite-canvas/model"
@@ -46,13 +50,13 @@ type aiProtocolAdapter struct {
 	videoError    func([]byte, model.ModelChannel, string, bool) string
 	videoContent  func(http.ResponseWriter, *http.Request, string) bool
 	videoID       func(string, string) bool
-	allImages     func(string) bool
 	uploads       func(model.ModelChannel, map[string]bool) (map[string]directAIUpload, error)
 }
 
 // HTTP 混合钩子留在原 handler 包边界，避免 service 反向依赖 handler。
 // 表只初始化一次；每阶段只执行自身钩子，bool 表示停止匹配，不表示字段是否改变。
 var builtinAIProtocols = []aiProtocolAdapter{
+	ucloudAIProtocol,
 	{
 		id: service.ModelChannelProtocolTokenDance,
 		path: func(channel model.ModelChannel, _ string, path string) (string, bool) {
@@ -67,7 +71,8 @@ var builtinAIProtocols = []aiProtocolAdapter{
 			}
 			return path, true
 		},
-		prepare: prepareTokenDanceRequest,
+		prepare:      prepareTokenDanceRequest,
+		copyResponse: copyTokenDanceKlingImageResponse,
 		videoResponse: func(payload []byte, request *http.Request, channel model.ModelChannel, modelName string, status bool) ([]byte, bool) {
 			return transformTokenDanceVideoResponse(payload, request, channel, modelName, status)
 		},
@@ -173,6 +178,18 @@ var builtinAIProtocols = []aiProtocolAdapter{
 	{
 		id: service.ModelChannelProtocolMiniMax,
 		path: func(channel model.ModelChannel, modelName string, path string) (string, bool) {
+			if (path == "/images/generations" || path == "/images/edits") && service.IsMiniMaxMetasoImageChannel(channel, modelName) {
+				return "/v2/image_generation", true
+			}
+			if (path == "/images/generations" || path == "/images/edits") && service.IsMiniMaxOfficialImageChannel(channel, modelName) {
+				if strings.HasSuffix(strings.TrimRight(strings.TrimSpace(channel.BaseURL), "/"), "/v1") {
+					return path, true
+				}
+				return "/v1" + path, true
+			}
+			if service.IsMiniMaxChannel(channel) && service.IsMiniMaxTTSModelName(modelName) && path == "/audio/speech" {
+				return "/v1/t2a_v2", true
+			}
 			if !isMiniMaxH3Channel(channel, modelName) {
 				return path, false
 			}
@@ -186,6 +203,14 @@ var builtinAIProtocols = []aiProtocolAdapter{
 				}
 			}
 			return path, true
+		},
+		prepare:      prepareMiniMaxTTSRequest,
+		copyResponse: func(w http.ResponseWriter, response *http.Response, request *http.Request, channel model.ModelChannel, logContext aiLogContext, onFailure func()) bool {
+			if (logContext.Endpoint == "/images/generations" || logContext.Endpoint == "/images/edits") && service.IsMiniMaxMetasoImageChannel(channel, logContext.Model) {
+				copyMetasoImageResponse(w, response, request, channel, logContext, onFailure)
+				return true
+			}
+			return copyMiniMaxTTSResponse(w, response, request, channel, logContext, onFailure)
 		},
 		videoResponse: func(payload []byte, request *http.Request, channel model.ModelChannel, modelName string, status bool) ([]byte, bool) {
 			if status && isMiniMaxH3Channel(channel, modelName) && strings.Contains(request.URL.Path, "/v2/query/video_generation/") {
@@ -210,71 +235,6 @@ var builtinAIProtocols = []aiProtocolAdapter{
 				}
 			}
 			return path, true
-		},
-	},
-	{
-		id:        service.ModelChannelProtocolKIE,
-		allImages: isKIESeedreamLayerDecompositionModel,
-		path: func(channel model.ModelChannel, modelName string, path string) (string, bool) {
-			if !isKIEChannel(channel, modelName) {
-				return path, false
-			}
-			if path == "/images/generations" && strings.EqualFold(strings.TrimSpace(modelName), "grok-imagine-image-2-0/text-to-image") {
-				return "/client/tasks", true
-			}
-			if path == "/videos" || path == "/images/generations" || path == "/images/edits" {
-				return "/jobs/createTask", true
-			}
-			if strings.HasPrefix(path, "/videos/") && !strings.HasSuffix(path, "/content") {
-				taskID := strings.TrimSpace(strings.TrimPrefix(path, "/videos/"))
-				if taskID != "" && !strings.Contains(taskID, "/") {
-					return "/jobs/recordInfo?taskId=" + url.QueryEscape(taskID), true
-				}
-			}
-			return path, true
-		},
-		prepare: func(input aiProtocolRequest) (aiProtocolRequest, bool, error) {
-			if !isKIEChannel(input.channel, input.modelName) || input.mode == aiProtocolProxyRequest && !isKIECreateTaskPath(input.path) || input.mode == aiProtocolVideoRequest && input.path != "/jobs/createTask" {
-				return input, false, nil
-			}
-			input.failureLabel = "KIE"
-			var err error
-			input.body, input.contentType, err = normalizeKIEVideoBody(input.body, input.contentType, input.modelName, input.channel)
-			return input, true, err
-		},
-		copyResponse: copyKIEVideoResponse,
-		videoResponse: func(payload []byte, request *http.Request, channel model.ModelChannel, modelName string, status bool) ([]byte, bool) {
-			if !isKIEChannel(channel, modelName) {
-				return nil, false
-			}
-			if status && strings.Contains(request.URL.Path, "/jobs/recordInfo") {
-				return transformKIETaskResponse(payload, modelName)
-			}
-			if !status && strings.Contains(request.URL.Path, "/jobs/createTask") {
-				return transformKIECreateVideoResponse(payload, modelName)
-			}
-			return nil, false
-		},
-		videoError: func(payload []byte, channel model.ModelChannel, modelName string, status bool) string {
-			if !isKIEChannel(channel, modelName) {
-				return ""
-			}
-			if status {
-				return readKIERecordInfoErrorMessage(payload)
-			}
-			return readKIECreateTaskErrorMessage(payload)
-		},
-		uploads: func(_ model.ModelChannel, kinds map[string]bool) (map[string]directAIUpload, error) {
-			uploads := map[string]directAIUpload{}
-			for kind, uploadPath := range map[string]string{"image": "images/user-uploads", "video": "videos/user-uploads", "audio": "audios/user-uploads"} {
-				if kinds[kind] {
-					uploads[kind] = directAIUpload{
-						URL: kieFileStreamUploadURL, FileField: "file", FileNameField: "fileName",
-						ExtraFields: map[string]string{"uploadPath": uploadPath}, ResponsePaths: []string{"data.downloadUrl", "data.fileUrl", "data.url"},
-					}
-				}
-			}
-			return uploads, nil
 		},
 	},
 	{
@@ -336,12 +296,11 @@ var builtinAIProtocols = []aiProtocolAdapter{
 			return nil, false
 		},
 		uploads: func(channel model.ModelChannel, kinds map[string]bool) (map[string]directAIUpload, error) {
-			if kinds["video"] || kinds["audio"] {
-				return nil, errors.New("APIMart 本地视频和音频参考暂不支持直传，请使用公网媒体地址")
-			}
 			uploads := map[string]directAIUpload{}
-			if kinds["image"] {
-				uploads["image"] = directAIUpload{URL: service.BuildModelChannelURL(channel, apimartImageUploadPath), FileField: "file", ResponsePaths: []string{"url"}}
+			for kind, path := range apimartUploadPaths {
+				if kinds[kind] {
+					uploads[kind] = directAIUpload{URL: service.BuildModelChannelURL(channel, path), FileField: "file", ResponsePaths: []string{"url"}}
+				}
 			}
 			return uploads, nil
 		},
@@ -456,6 +415,47 @@ func prepareAIProtocolRequest(input aiProtocolRequest) (aiProtocolRequest, strin
 	return input, "", nil
 }
 
+func copyMetasoImageResponse(w http.ResponseWriter, response *http.Response, request *http.Request, channel model.ModelChannel, logContext aiLogContext, onFailure func()) {
+	payload, _ := io.ReadAll(io.LimitReader(response.Body, 512*1024))
+	var created struct {
+		TaskID string `json:"task_id"`
+	}
+	errorMessage := ""
+	var urls []string
+	if json.Unmarshal(payload, &created) != nil || created.TaskID == "" {
+		errorMessage = readUpstreamAIErrorMessage(payload, 0)
+	} else {
+		pollURL := service.BuildModelChannelURL(channel, "/v2/query/image_generation/"+url.PathEscape(created.TaskID))
+		ctx, cancel := context.WithTimeout(request.Context(), service.HTTPClientForChannel(channel).Timeout)
+		defer cancel()
+		urls, errorMessage = pollAsyncImageTask(request.WithContext(ctx), channel, pollURL, readMetasoImageTaskResult, "METASO")
+	}
+	writeAsyncImagesResponse(w, response.StatusCode, urls, errorMessage, logContext, onFailure)
+}
+
+func readMetasoImageTaskResult(payload []byte) ([]string, bool, string) {
+	var result map[string]any
+	if err := json.Unmarshal(payload, &result); err != nil {
+		return nil, false, err.Error()
+	}
+	if message := readStringPath(result, "error.message"); message != "" {
+		return nil, false, message
+	}
+	switch readStringPath(result, "task.status") {
+	case "queued", "running":
+		return nil, false, ""
+	case "succeeded":
+		if imageURL, err := url.Parse(readStringPath(result, "task.content.url")); err == nil && imageURL.Host != "" && (imageURL.Scheme == "https" || imageURL.Scheme == "http") {
+			return []string{imageURL.String()}, true, ""
+		}
+		return nil, true, ""
+	case "failed":
+		return nil, false, firstNonEmpty(readStringPath(result, "task.error_message"), "秘塔图片任务失败")
+	default:
+		return nil, false, "秘塔图片任务返回了无效状态"
+	}
+}
+
 func copyAIProtocolResponse(w http.ResponseWriter, response *http.Response, request *http.Request, channel model.ModelChannel, context aiLogContext, onFailure func()) bool {
 	for _, adapter := range builtinAIProtocols {
 		if adapter.copyResponse != nil && adapter.copyResponse(w, response, request, channel, context, onFailure) {
@@ -496,11 +496,211 @@ func isAIProtocolVideoID(modelName string, id string) bool {
 	return false
 }
 
-func allAIProtocolImageResults(modelName string) bool {
-	for _, adapter := range builtinAIProtocols {
-		if adapter.allImages != nil && adapter.allImages(modelName) {
+func toStringSafe(value any) string {
+	if value == nil {
+		return ""
+	}
+
+	switch v := value.(type) {
+	case string:
+		return v
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return ""
+		}
+		s := strings.TrimSpace(string(b))
+		s = strings.TrimPrefix(s, "\"")
+		s = strings.TrimSuffix(s, "\"")
+		return s
+	}
+}
+
+func boolLike(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "1", "true", "yes", "on":
 			return true
+		default:
+			return false
+		}
+	case float64:
+		return v != 0
+	case int:
+		return v != 0
+	default:
+		return false
+	}
+}
+
+func isEmptyValue(value any) bool {
+	if value == nil {
+		return true
+	}
+
+	switch v := value.(type) {
+	case string:
+		return strings.TrimSpace(v) == ""
+	case []any:
+		return len(v) == 0
+	case []string:
+		return len(v) == 0
+	default:
+		return false
+	}
+}
+
+func escapeFormFilename(filename string) string {
+	filename = strings.ReplaceAll(filename, "\\", "\\\\")
+	return strings.ReplaceAll(filename, `"`, `\"`)
+}
+
+func readStringSlice(value any) []string {
+	switch v := value.(type) {
+	case []string:
+		return v
+	case []any:
+		result := make([]string, 0, len(v))
+		for _, item := range v {
+			s := strings.TrimSpace(toStringSafe(item))
+			if s != "" {
+				result = append(result, s)
+			}
+		}
+		return result
+	default:
+		return nil
+	}
+}
+
+func normalizeQualityResolution(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "low", "standard", "1k":
+		return "1K"
+	case "medium", "hd", "2k":
+		return "2K"
+	case "high", "4k":
+		return "4K"
+	default:
+		return ""
+	}
+}
+
+func nearestAspectRatio(width, height int) (string, bool) {
+	value := float64(width) / float64(height)
+	options := []struct {
+		name  string
+		ratio float64
+	}{
+		{"1:1", 1.0},
+		{"1:4", 1.0 / 4.0},
+		{"16:9", 16.0 / 9.0},
+		{"1:8", 1.0 / 8.0},
+		{"21:9", 21.0 / 9.0},
+		{"2:3", 2.0 / 3.0},
+		{"3:2", 3.0 / 2.0},
+		{"3:4", 3.0 / 4.0},
+		{"4:1", 4.0},
+		{"4:3", 4.0 / 3.0},
+		{"4:5", 4.0 / 5.0},
+		{"5:4", 5.0 / 4.0},
+		{"8:1", 8.0},
+		{"9:16", 9.0 / 16.0},
+	}
+
+	bestName := ""
+	bestDiff := math.MaxFloat64
+	for _, option := range options {
+		diff := math.Abs(value-option.ratio) / option.ratio
+		if diff < bestDiff {
+			bestDiff = diff
+			bestName = option.name
 		}
 	}
-	return false
+
+	if bestDiff <= 0.04 {
+		return bestName, true
+	}
+	return "", false
+}
+
+func normalizeAspectRatio(value string) string {
+	value = strings.ReplaceAll(strings.TrimSpace(strings.ToLower(value)), " ", "")
+
+	switch value {
+	case "", "auto", "adaptive":
+		return value
+	case "landscape":
+		return "16:9"
+	case "portrait":
+		return "9:16"
+	case "square", "square_hd":
+		return "1:1"
+	case "landscape_16_9":
+		return "16:9"
+	case "portrait_16_9":
+		return "9:16"
+	case "landscape_4_3":
+		return "4:3"
+	case "portrait_4_3":
+		return "3:4"
+	case "1280x720", "1920x1080", "1024x576", "720x405":
+		return "16:9"
+	case "720x1280", "1080x1920", "576x1024", "405x720":
+		return "9:16"
+	case "1024x1024", "1080x1080", "960x960":
+		return "1:1"
+	default:
+		if ratio, ok := normalizeAspectPair(value); ok {
+			return ratio
+		}
+		return value
+	}
+}
+
+func normalizeAspectPair(value string) (string, bool) {
+	var parts []string
+	switch {
+	case strings.Contains(value, "x"):
+		parts = strings.Split(value, "x")
+	case strings.Contains(value, "*"):
+		parts = strings.Split(value, "*")
+	case strings.Contains(value, ":"):
+		parts = strings.Split(value, ":")
+	default:
+		return "", false
+	}
+
+	if len(parts) != 2 {
+		return "", false
+	}
+
+	width, err := strconv.Atoi(parts[0])
+	if err != nil || width <= 0 {
+		return "", false
+	}
+	height, err := strconv.Atoi(parts[1])
+	if err != nil || height <= 0 {
+		return "", false
+	}
+
+	if ratio, ok := nearestAspectRatio(width, height); ok {
+		return ratio, true
+	}
+
+	divisor := gcdInt(width, height)
+	return strconv.Itoa(width/divisor) + ":" + strconv.Itoa(height/divisor), true
+}
+
+func gcdInt(a, b int) int {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	if a < 0 {
+		return -a
+	}
+	return a
 }

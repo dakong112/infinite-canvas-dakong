@@ -5,12 +5,14 @@ import React, { useEffect, useRef, useState } from "react";
 import { canvasThemes, type CanvasBackgroundMode } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { ViewportTransform } from "../types";
+import type { CanvasAlignmentGuides } from "../utils/canvas-alignment";
 
 type InfiniteCanvasProps = {
     containerRef: React.RefObject<HTMLDivElement | null>;
     viewport: ViewportTransform;
     tool: "select" | "pan";
     backgroundMode?: CanvasBackgroundMode;
+    alignmentGuides?: CanvasAlignmentGuides;
     onViewportChange: (viewport: ViewportTransform) => void;
     onCanvasMouseDown?: (event: React.PointerEvent<HTMLDivElement>) => void;
     onCanvasDeselect?: () => void;
@@ -20,7 +22,7 @@ type InfiniteCanvasProps = {
     children: React.ReactNode;
 };
 
-export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = "lines", onViewportChange, onCanvasMouseDown, onCanvasDeselect, onCanvasDoubleClick, onContextMenu, onDrop, children }: InfiniteCanvasProps) {
+export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = "lines", alignmentGuides = {}, onViewportChange, onCanvasMouseDown, onCanvasDeselect, onCanvasDoubleClick, onContextMenu, onDrop, children }: InfiniteCanvasProps) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const panState = useRef({
         isPanning: false,
@@ -34,6 +36,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
     const scaleRef = useRef(viewport.k);
     const frameRef = useRef<number | null>(null);
     const nextViewportRef = useRef<ViewportTransform | null>(null);
+    const spaceAudioRef = useRef<Element | null>(null);
     const [isSpacePressed, setIsSpacePressed] = useState(false);
     const [isPanning, setIsPanning] = useState(false);
 
@@ -50,10 +53,11 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
 
     useEffect(() => {
         const handleKeyDown = (event: KeyboardEvent) => {
-            if (event.code !== "Space") return;
+            if (event.code !== "Space") { spaceAudioRef.current = null; return; }
             const target = event.target instanceof Element ? event.target : null;
             if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement || target?.closest("[contenteditable='true']")) return;
             event.preventDefault();
+            if (!event.repeat) spaceAudioRef.current = event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ? null : containerRef.current?.querySelector("[data-audio-player]") ?? null;
             setIsSpacePressed(true);
         };
 
@@ -61,11 +65,15 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             if (event.code === "Space") {
                 const target = event.target instanceof Element ? event.target : null;
                 if (!(event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement || target?.closest("[contenteditable='true']"))) event.preventDefault();
+                const player = spaceAudioRef.current;
+                spaceAudioRef.current = null;
+                if (player?.matches("[data-audio-player]")) player.querySelector("button")?.click();
                 setIsSpacePressed(false);
             }
         };
 
         const handleBlur = () => {
+            spaceAudioRef.current = null;
             setIsSpacePressed(false);
             panState.current.isPanning = false;
             setIsPanning(false);
@@ -80,7 +88,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             window.removeEventListener("keyup", handleKeyUp);
             window.removeEventListener("blur", handleBlur);
         };
-    }, []);
+    }, [containerRef]);
 
     const handleWheel = (event: React.WheelEvent<HTMLDivElement> | WheelEvent) => {
         const target = event.target instanceof Element ? event.target : null;
@@ -109,6 +117,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
     };
 
     const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+        spaceAudioRef.current = null;
         const target = event.target instanceof Element ? event.target : null;
         const temporaryTool = isSpacePressed;
         const activeTool = temporaryTool ? (tool === "select" ? "pan" : "select") : tool;
@@ -117,7 +126,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
         if (target?.closest("[data-canvas-no-zoom]") && activeTool !== "pan") return;
         if (target?.closest("[data-connection-create-menu]")) return;
         const isBackgroundClick = !target?.closest("[data-node-id],[data-connection-id]");
-        if (event.button === 0 && isBackgroundClick && document.activeElement instanceof HTMLElement && (document.activeElement.isContentEditable || document.activeElement instanceof HTMLMediaElement)) document.activeElement.blur();
+        if (event.button === 0 && isBackgroundClick && event.currentTarget.contains(target) && document.activeElement instanceof HTMLElement && document.activeElement !== document.body) document.activeElement.blur();
 
         if (shouldPan) {
             event.preventDefault();
@@ -234,6 +243,24 @@ export function InfiniteCanvas({ containerRef, viewport, tool, backgroundMode = 
             onDrop={onDrop}
         >
             <CanvasGrid viewport={viewport} mode={backgroundMode} />
+            {typeof alignmentGuides.vertical === "number" ? (
+                <div
+                    className="pointer-events-none absolute inset-y-0 z-[90] w-px opacity-[.48]"
+                    style={{
+                        left: viewport.x + alignmentGuides.vertical * viewport.k,
+                        backgroundImage: `repeating-linear-gradient(to bottom, ${theme.canvas.selectionStroke} 0 5px, transparent 5px 10px)`,
+                    }}
+                />
+            ) : null}
+            {typeof alignmentGuides.horizontal === "number" ? (
+                <div
+                    className="pointer-events-none absolute inset-x-0 z-[90] h-px opacity-[.48]"
+                    style={{
+                        top: viewport.y + alignmentGuides.horizontal * viewport.k,
+                        backgroundImage: `repeating-linear-gradient(to right, ${theme.canvas.selectionStroke} 0 5px, transparent 5px 10px)`,
+                    }}
+                />
+            ) : null}
             <div
                 className="absolute origin-top-left"
                 style={{ transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.k})`, "--canvas-inverse-scale": 1 / viewport.k } as React.CSSProperties}

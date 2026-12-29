@@ -9,11 +9,14 @@ import { isMimoPresetTtsModel, isMimoTtsModel, isMimoVoiceCloneModel, isMimoVoic
 import { modelChannelAttributionHeaders } from "@/lib/model-channel";
 import { geminiActionUrl, geminiDirectHeaders, geminiErrorMessage, isGeminiConfig, isGeminiTtsModel } from "@/lib/gemini";
 import { geminiPcmBase64ToWav, normalizeGeminiTtsVoice } from "@/lib/gemini-tts";
+import { isMiniMaxTtsConfig, normalizeMiniMaxTtsFormat, normalizeMiniMaxTtsSpeed, normalizeMiniMaxTtsVoice, type MiniMaxTtsVoice } from "@/lib/minimax-tts";
 import { resolveMediaUrl, uploadMediaFile, uploadRemoteMediaToServer, type UploadedFile } from "@/services/file-storage";
 import { autoSyncToCloud } from "@/services/image-storage";
 import { buildApiUrl, channelIdForActiveModel, channelProtocolForConfig, channelRouteHeader, localChannelForActiveModel, type AiConfig } from "@/stores/use-config-store";
 import { useUserStore } from "@/stores/use-user-store";
 import type { ReferenceAudio } from "@/types/media";
+import { tokenDanceGatewayURL } from "./protocols/tokendance";
+import { createUCloudAudioBody, isUCloudAudioConfig } from "./ucloud";
 
 export type CanvasAudioTask = {
     id: string;
@@ -36,7 +39,10 @@ export type CanvasAudioTaskOptions = { nodeId?: string; sourceId?: string; clien
 
 type MiMoAudioResponse = { choices?: Array<{ message?: { audio?: { data?: string } } }> };
 type GeminiAudioResponse = { candidates?: Array<{ content?: { parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }> } }>; error?: { message?: string }; promptFeedback?: { blockReason?: string } };
+type MiniMaxAudioResponse = { data?: { audio?: string }; base_resp?: { status_code?: number; status_msg?: string } };
+type MiniMaxVoicesResponse = { code?: number; msg?: string; system_voice?: MiniMaxTtsVoice[]; base_resp?: { status_code?: number; status_msg?: string } };
 const grokTtsVoiceRequests = new Map<string, Promise<GrokTtsVoice[]>>();
+const miniMaxTtsVoiceRequests = new Map<string, Promise<MiniMaxTtsVoice[]>>();
 
 function usesAccountProxy(config: AiConfig) {
     const token = useUserStore.getState().token;
@@ -90,6 +96,28 @@ export function fetchGrokTtsVoices(config: AiConfig, model: string) {
     return request;
 }
 
+export function fetchMiniMaxTtsVoices(config: AiConfig, model: string) {
+    const requestConfig = { ...config, model, audioModel: model };
+    const proxy = usesAccountProxy(requestConfig);
+    const channel = localChannelForActiveModel(requestConfig);
+    const url = proxy ? "/api/v1/tts/voices" : buildApiUrl(channel?.baseUrl || config.baseUrl, "/get_voice");
+    const requestKey = `${url}|${channelIdForActiveModel(requestConfig)}|${model}`;
+    const existing = miniMaxTtsVoiceRequests.get(requestKey);
+    if (existing) return existing;
+
+    const request = (proxy
+        ? axios.get<MiniMaxVoicesResponse>(url, { headers: aiHeaders(requestConfig), params: { model } })
+        : axios.post<MiniMaxVoicesResponse>(url, { voice_type: "system" }, { headers: aiHeaders(requestConfig) }))
+        .then((response) => {
+            if (response.data.code) throw new Error(response.data.msg || "MiniMax 音色读取失败");
+            if (response.data.base_resp?.status_code) throw new Error(response.data.base_resp.status_msg || "MiniMax 音色读取失败");
+            return Array.isArray(response.data.system_voice) ? response.data.system_voice.filter((voice) => Boolean(voice.voice_id?.trim())) : [];
+        })
+        .catch((error) => { miniMaxTtsVoiceRequests.delete(requestKey); throw error; });
+    miniMaxTtsVoiceRequests.set(requestKey, request);
+    return request;
+}
+
 export async function requestAudioGeneration(config: AiConfig, prompt: string, referenceAudio?: ReferenceAudio, signal?: AbortSignal): Promise<Blob> {
     const model = (config.model || config.audioModel).trim();
 	const translation = await findParameterTranslation({...config,model});
@@ -115,6 +143,38 @@ export async function requestAudioGeneration(config: AiConfig, prompt: string, r
             );
             refreshRemoteUser(config);
             return decodeGeminiAudio(response.data);
+        }
+        if (!usesAccountProxy(config) && isMiniMaxTtsConfig(config, model)) {
+            if (referenceAudio) throw new Error("MiniMax TTS 不支持参考音频");
+            const requestConfig = { ...config, model, audioModel: model };
+            const channel = localChannelForActiveModel(requestConfig);
+            const baseUrl = channel?.baseUrl || config.baseUrl;
+            const url = channelProtocolForConfig(requestConfig) === "tokendance"
+                ? tokenDanceGatewayURL(baseUrl, "/minimax/v1/t2a_v2")
+                : buildApiUrl(baseUrl, "/t2a_v2");
+            const response = await axios.post<MiniMaxAudioResponse>(
+                url,
+                {
+                    model,
+                    text: prompt,
+                    stream: false,
+                    output_format: "hex",
+                    voice_setting: {
+                        voice_id: normalizeMiniMaxTtsVoice(requestConfig.miniMaxTtsVoice),
+                        speed: Number(normalizeMiniMaxTtsSpeed(requestConfig.miniMaxTtsSpeed)),
+                        vol: 1,
+                        pitch: 0,
+                    },
+                    audio_setting: {
+                        sample_rate: 32000,
+                        bitrate: 128000,
+                        format: normalizeMiniMaxTtsFormat(requestConfig.miniMaxTtsFormat),
+                        channel: 1,
+                    },
+                },
+                { headers: aiHeaders(requestConfig), signal },
+            );
+            return decodeMiniMaxAudio(response.data, normalizeMiniMaxTtsFormat(requestConfig.miniMaxTtsFormat));
         }
         if (isMimoTtsModel(model) && !usesAccountProxy(config)) {
             const format = normalizeMimoTtsFormat(config.mimoTtsFormat);
@@ -145,9 +205,10 @@ export async function createCanvasAudioTask(config: AiConfig, prompt: string, op
 	if (!translation || !translation.accountProxy) {
     if (!translation) assertAudioConfig(config, model);
 
-    if (!translation && !usesAccountProxy(config) && isAutoDLConfig(config, model)) {
+    const directProvider = !translation && !usesAccountProxy(config) ? (isAutoDLConfig(config, model) ? "autodl" : isUCloudAudioConfig(config, model) ? "ucloud" : null) : null;
+    if (directProvider) {
         const body = await buildAudioSpeechRequest(config, model, prompt, referenceAudio);
-        const result = await (await import("./direct-ai")).requestDirectAudioURL({ ...config, model }, "autodl", body, options.signal);
+        const result = await (await import("./direct-ai")).requestDirectAudioURL({ ...config, model, audioModel: model }, directProvider, body, options.signal);
         return syncGeneratedAudio({ id: options.clientTaskId || result.id, status: "completed", progress: 100, url: result.url, audio_url: result.url, mimeType: "audio/wav" }, result.id);
     }
     if (!usesAccountProxy(config) || isGeminiTtsModel(model) && isGeminiConfig(config, model)) {
@@ -197,17 +258,20 @@ export async function createCanvasAudioTask(config: AiConfig, prompt: string, op
 }
 
 async function audioTranslationInput(config: AiConfig, model: string, prompt: string, referenceAudio?: ReferenceAudio): Promise<TranslationInput> {
+    const miniMax = isMiniMaxTtsConfig(config, model);
     const voice =
         isGeminiTtsModel(model) && isGeminiConfig(config, model)
             ? config.geminiTtsVoice
             : isGlmTtsModel(model)
               ? config.glmTtsVoice
-              : isMimoTtsModel(model)
-                ? config.mimoTtsVoice
-                : isGrok2APITtsConfig(config, model)
-                  ? config.grokTtsVoice
-                  : config.audioVoice;
-    const speed = isGlmTtsModel(model) ? config.glmTtsSpeed : isGrok2APITtsConfig(config, model) ? config.grokTtsSpeed : config.audioSpeed;
+              : miniMax
+                ? config.miniMaxTtsVoice
+                : isMimoTtsModel(model)
+                  ? config.mimoTtsVoice
+                  : isGrok2APITtsConfig(config, model)
+                    ? config.grokTtsVoice
+                    : config.audioVoice;
+    const speed = isGlmTtsModel(model) ? config.glmTtsSpeed : miniMax ? config.miniMaxTtsSpeed : isGrok2APITtsConfig(config, model) ? config.grokTtsSpeed : config.audioSpeed;
     return {
         kind: "audio",
         variables: {
@@ -238,7 +302,10 @@ export async function pollCanvasAudioTaskStatus(taskId: string, signal?: AbortSi
 async function syncGeneratedAudio(task: CanvasAudioTask, resultId = task.started_at): Promise<CanvasAudioTask> {
     const url = task.audio_url || task.url || "";
     if (task.status !== "completed" || !url || task.storageKey) return task;
-    const media = await autoSyncToCloud(`audio:${task.id}:${resultId}`, () => uploadRemoteMediaToServer(url, "media"));
+    const key = `audio:${task.id}:${resultId}`;
+    const media = /^data:/i.test(url)
+        ? await uploadMediaFile(url, "audio", key).catch(() => null)
+        : await autoSyncToCloud(key, () => uploadRemoteMediaToServer(url, "media"));
     return media ? { ...task, url: media.url, audio_url: media.url, storageKey: media.storageKey, bytes: media.bytes, mimeType: media.mimeType } : task;
 }
 
@@ -248,9 +315,22 @@ async function buildAudioSpeechRequest(config: AiConfig, model: string, prompt: 
         const { autoDLReferenceURL } = await import("./direct-ai");
         return { model, input: prompt, reference_audio: await autoDLReferenceURL(referenceAudio) };
     }
+    if (isUCloudAudioConfig(config, model)) {
+        return createUCloudAudioBody({ ...config, model, audioModel: model }, model, prompt, referenceAudio);
+    }
     if (isGeminiTtsModel(model) && isGeminiConfig(config, model)) {
         if (referenceAudio) throw new Error("Gemini TTS 不支持参考音频");
         return { model, ...buildGeminiTtsRequest(config, prompt) };
+    }
+    if (isMiniMaxTtsConfig(config, model)) {
+        if (referenceAudio) throw new Error("MiniMax TTS 不支持参考音频");
+        return {
+            model,
+            input: prompt,
+            voice: normalizeMiniMaxTtsVoice(config.miniMaxTtsVoice),
+            response_format: normalizeMiniMaxTtsFormat(config.miniMaxTtsFormat),
+            speed: Number(normalizeMiniMaxTtsSpeed(config.miniMaxTtsSpeed)),
+        };
     }
     if (isGlmTtsModel(model)) {
         if (prompt.length > 1024) throw new Error("GLM-TTS 文本不能超过 1024 个字符");
@@ -297,7 +377,9 @@ async function buildAudioSpeechRequest(config: AiConfig, model: string, prompt: 
 }
 
 function audioResponseFormat(config: AiConfig, model: string) {
+    if (isUCloudAudioConfig(config, model)) return "wav";
     if (isGeminiTtsModel(model) && isGeminiConfig(config, model)) return "wav";
+    if (isMiniMaxTtsConfig(config, model)) return normalizeMiniMaxTtsFormat(config.miniMaxTtsFormat);
     if (isGlmTtsModel(model)) return normalizeGlmTtsFormat(config.glmTtsFormat);
     if (isMimoTtsModel(model)) return normalizeMimoTtsFormat(config.mimoTtsFormat);
     if (isGrok2APITtsConfig(config, model)) return normalizeGrokTtsFormat(config.grokTtsFormat);
@@ -318,6 +400,17 @@ function decodeGeminiAudio(payload: GeminiAudioResponse) {
     const inlineData = payload.candidates?.flatMap((candidate) => candidate.content?.parts || []).find((part) => Boolean(part.inlineData?.data))?.inlineData;
     if (!inlineData?.data) throw new Error(geminiErrorMessage(payload, "Gemini TTS 没有返回音频数据"));
     return geminiPcmBase64ToWav(inlineData.data);
+}
+
+function decodeMiniMaxAudio(payload: MiniMaxAudioResponse, format: string) {
+    if (payload.base_resp?.status_code) throw new Error(payload.base_resp.status_msg || "MiniMax TTS 生成失败");
+    const audio = payload.data?.audio?.trim() || "";
+    if (!audio || audio.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(audio)) throw new Error("MiniMax TTS 没有返回有效音频");
+    const bytes = new Uint8Array(audio.length / 2);
+    for (let index = 0; index < bytes.length; index += 1) {
+        bytes[index] = Number.parseInt(audio.slice(index * 2, index * 2 + 2), 16);
+    }
+    return new Blob([bytes], { type: audioMimeType(format) });
 }
 
 async function buildMiMoNativeRequest(config: AiConfig, model: string, prompt: string, referenceAudio?: ReferenceAudio) {
@@ -389,12 +482,12 @@ function decodeMiMoAudio(payload: MiMoAudioResponse, format: string) {
 function assertAudioConfig(config: AiConfig, model: string) {
     if (!model) throw new Error("请先配置音频模型");
     if (config.channelMode !== "local") return;
-    if (!isMimoTtsModel(model) && !isGeminiConfig(config, model) && !isAutoDLConfig(config, model)) {
+    if (!isMimoTtsModel(model) && !isGeminiConfig(config, model) && !isAutoDLConfig(config, model) && !isUCloudAudioConfig(config, model)) {
         if (!config.baseUrl.trim()) throw new Error("请先配置 Base URL");
         if (!config.apiKey.trim()) throw new Error("请先配置 API Key");
         return;
     }
-    const channel = localChannelForActiveModel(config);
+    const channel = localChannelForActiveModel({ ...config, model, audioModel: model });
     if (!(channel?.baseUrl || config.baseUrl).trim()) throw new Error("请先配置 Base URL");
     if (!(channel?.apiKey || config.apiKey).trim()) throw new Error("请先配置 API Key");
 }

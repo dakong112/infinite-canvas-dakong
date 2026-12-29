@@ -13,7 +13,7 @@ import (
 )
 
 func normalizeAPIMartImageBody(body []byte, contentType string, modelName string, channel model.ModelChannel) ([]byte, string, error) {
-	payload, err := readAPIMartPayload(body, contentType, channel)
+	payload, err := readAPIMartPayload(body, contentType, channel, false)
 	if err != nil {
 		return body, contentType, err
 	}
@@ -44,9 +44,49 @@ func normalizeAPIMartImageParams(payload map[string]any, modelName string, chann
 	}
 
 	normalizeAPIMartResolution(payload, config)
+	size := payload["size"]
 	normalizeAPIMartAspect(payload, config)
+	switch modelName {
+	case "minimax-h3-image":
+		if _, _, ok := parseAPIMartSize(toStringSafe(size)); ok {
+			payload["size"] = size
+			delete(payload, "resolution")
+		}
+	case "mai-image-2.6", "mai-image-2.7":
+		maxPixels := 4_194_304
+		if modelName == "mai-image-2.6" {
+			maxPixels = 2_359_296
+		}
+		if w, h, ok := parseAPIMartSize(toStringSafe(size)); ok && w >= 768 && h >= 768 && w <= maxPixels/h {
+			payload["size"] = size
+		}
+	case "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst":
+		w, h, ok := parseAPIMartSize(toStringSafe(size))
+		if ok && w <= 3840 && h <= 3840 && w%16 == 0 && h%16 == 0 &&
+			w <= 3*h && h <= 3*w &&
+			w*h >= 655_360 && w*h <= 8_294_400 {
+			payload["size"] = size
+		}
+	}
 	normalizeAPIMartImageCount(payload, config)
 	normalizeAPIMartImageQuality(payload, config)
+	switch modelName {
+	case "gpt-image-2.6-flare", "gpt-image-2.6-sunburst":
+		if payload["output_format"] == "svg" && payload["svg"] == nil {
+			payload["svg"] = map[string]any{"model": "gpt-5.4-mini"}
+		}
+		if payload["output_format"] == "gif" && size != nil {
+			if size == "1024x1024" {
+				delete(payload, "size")
+			} else {
+				payload["size"] = size
+			}
+		}
+	case "gpt-image-2.6-ext":
+		if payload["output_format"] == "gif" {
+			delete(payload, "size")
+		}
+	}
 	if apimartImageReferenceExcluded(modelName) {
 		clearAPIMartImageReferenceFields(payload)
 	} else {
@@ -69,14 +109,25 @@ func apimartImageConfig(modelName string) apimartInputConfig {
 	}
 
 	switch {
+	case model == "minimax-h3-image":
+		config.hasOutput = true
+	case model == "mai-image-2-6", model == "mai-image-2-7":
+		config.maxResolution = "2K"
+	case model == "kling-v4-image", model == "kling-image-4-0":
+		config.minResolution = "2K"
 	case strings.Contains(model, "gpt-image-2") && strings.Contains(model, "official"):
 		config.resolutionCase = "lower"
 		config.hasQuality = true
 		config.hasOutput = true
 	case strings.Contains(model, "gpt-image-2"):
-		config.resolutionCase = "lower"
+		if model != "gpt-image-2-5-ext" {
+			config.resolutionCase = "lower"
+		}
 		config.hasQuality = true
-		config.hasOutput = false
+		switch model {
+		case "gpt-image-2-5-flare", "gpt-image-2-5-sunburst", "gpt-image-2-6-flare", "gpt-image-2-6-sunburst", "gpt-image-2-6-ext":
+			config.hasOutput = true
+		}
 	case strings.Contains(model, "gpt-4o-image"):
 		config.hasResolution = false
 	case strings.Contains(model, "gpt-image-1"):
@@ -166,6 +217,7 @@ func apimartImageReferenceExcluded(modelName string) bool {
 func clearAPIMartImageReferenceFields(payload map[string]any) {
 	for _, key := range []string{
 		"image",
+		"image[]",
 		"images",
 		"image_url",
 		"image_urls",
@@ -214,7 +266,7 @@ func copyAPIMartImageResponse(w http.ResponseWriter, response *http.Response, re
 
 	payload, _ := io.ReadAll(response.Body)
 	if imageURLs, ok := readAPIMartDirectImageURLs(payload); ok {
-		writeAPIMartImagesResponse(w, response.StatusCode, imageURLs, logContext)
+		writeAsyncImagesResponse(w, response.StatusCode, imageURLs, "", logContext, nil)
 		return true
 	}
 
@@ -226,20 +278,12 @@ func copyAPIMartImageResponse(w http.ResponseWriter, response *http.Response, re
 		return true
 	}
 
-	imageURLs, errorMessage := pollAPIMartImageTask(request, channel, taskID)
-	if errorMessage != "" {
-		if onFailure != nil {
-			onFailure()
-		}
-		writeAPIMartImageError(w, response.StatusCode, errorMessage, logContext)
-		return true
-	}
-	writeAPIMartImagesResponse(w, response.StatusCode, imageURLs, logContext)
+	imageURLs, errorMessage := pollAsyncImageTask(request, channel, buildAPIMartTaskURL(channel, taskID), readAPIMartImageTaskResult, "APIMart")
+	writeAsyncImagesResponse(w, response.StatusCode, imageURLs, errorMessage, logContext, onFailure)
 	return true
 }
 
-func pollAPIMartImageTask(request *http.Request, channel model.ModelChannel, taskID string) ([]string, string) {
-	pollURL := buildAPIMartTaskURL(channel, taskID)
+func pollAsyncImageTask(request *http.Request, channel model.ModelChannel, pollURL string, readResult func([]byte) ([]string, bool, string), provider string) ([]string, string) {
 	for attempt := 0; attempt < 300; attempt++ {
 		if attempt > 0 {
 			select {
@@ -263,18 +307,18 @@ func pollAPIMartImageTask(request *http.Request, channel model.ModelChannel, tas
 		if response.StatusCode >= http.StatusBadRequest {
 			return nil, readUpstreamAIErrorMessage(body, response.StatusCode)
 		}
-		imageURLs, done, errorMessage := readAPIMartImageTaskResult(body)
+		imageURLs, done, errorMessage := readResult(body)
 		if errorMessage != "" {
 			return nil, errorMessage
 		}
 		if done {
 			if len(imageURLs) == 0 {
-				return nil, "APIMart image task completed but returned no image URL"
+				return nil, provider + " image task completed but returned no image URL"
 			}
 			return imageURLs, ""
 		}
 	}
-	return nil, "APIMart image task timed out"
+	return nil, provider + " image task timed out"
 }
 
 func readAPIMartImageTaskResult(payload []byte) ([]string, bool, string) {
@@ -379,7 +423,14 @@ func readAPIMartDirectImageURLs(payload []byte) ([]string, bool) {
 	return urls, len(urls) > 0
 }
 
-func writeAPIMartImagesResponse(w http.ResponseWriter, statusCode int, imageURLs []string, logContext aiLogContext) {
+func writeAsyncImagesResponse(w http.ResponseWriter, statusCode int, imageURLs []string, errorMessage string, logContext aiLogContext, onFailure func()) {
+	if errorMessage != "" {
+		if onFailure != nil {
+			onFailure()
+		}
+		writeAsyncImageError(w, statusCode, errorMessage, logContext)
+		return
+	}
 	items := make([]map[string]any, 0, len(imageURLs))
 	for _, imageURL := range imageURLs {
 		items = append(items, map[string]any{"url": imageURL})
@@ -390,7 +441,7 @@ func writeAPIMartImagesResponse(w http.ResponseWriter, statusCode int, imageURLs
 	}
 	encoded, err := json.Marshal(converted)
 	if err != nil {
-		writeAPIMartImageError(w, statusCode, err.Error(), logContext)
+		writeAsyncImageError(w, statusCode, err.Error(), logContext)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -399,7 +450,7 @@ func writeAPIMartImagesResponse(w http.ResponseWriter, statusCode int, imageURLs
 	saveAIProxyLog(logContext, statusCode, string(encoded), "")
 }
 
-func writeAPIMartImageError(w http.ResponseWriter, statusCode int, message string, logContext aiLogContext) {
+func writeAsyncImageError(w http.ResponseWriter, statusCode int, message string, logContext aiLogContext) {
 	if statusCode < http.StatusBadRequest {
 		statusCode = http.StatusBadGateway
 	}

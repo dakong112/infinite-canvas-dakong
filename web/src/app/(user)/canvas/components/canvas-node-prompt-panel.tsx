@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowUp, LoaderCircle, Maximize2, Square } from "lucide-react";
 import { Button, Modal, Tooltip } from "antd";
 
@@ -16,10 +16,11 @@ import { CanvasImageSettingsPopover } from "./canvas-image-settings-popover";
 import { CanvasCameraControl } from "./canvas-camera-control";
 import { CanvasPromptLibrary } from "./canvas-prompt-library";
 import { CanvasAudioSettingsPopover, type CanvasAudioSettingKey } from "./canvas-audio-settings-popover";
-import { CanvasPromptChipInput } from "./canvas-prompt-chip-input";
+import { CanvasPromptChipInput, promptSeparator } from "./canvas-prompt-chip-input";
+import { CanvasNodeVideoTrimDialog } from "./canvas-node-video-trim-dialog";
 import { CanvasNodeReferenceBar } from "./canvas-node-reference-bar";
 import { CanvasVideoSettingsPopover, type CanvasVideoFrameOption, type CanvasVideoResourceOption } from "./canvas-video-settings-popover";
-import { CanvasNodeType, type CanvasGenerationMode, type CanvasNodeData, type CanvasNodeMetadata } from "../types";
+import { CanvasNodeType, type CanvasGenerationMode, type CanvasNodeData, type CanvasNodeMetadata, type VideoRange } from "../types";
 import { PANORAMA_IMAGE_SIZE, isCanvasImageNodeType, isPanoramaNodeType } from "../utils/canvas-panorama";
 import type { CanvasResourceReference } from "../utils/canvas-resource-references";
 
@@ -27,23 +28,34 @@ export type { CanvasVideoFrameOption };
 
 export type CanvasNodeGenerationMode = CanvasGenerationMode;
 
+const NO_RANGES: VideoRange[] = [];
+
+export function videoRangeDeleteSpan(prompt: string, range: VideoRange): [number, number] {
+    const start = range.offset;
+    const end = start + range.label.length;
+    const side = promptSeparator(prompt[start - 1], prompt[end]);
+    return [side === "left" ? start - 1 : start, side === "right" ? end + 1 : end];
+}
+
 type CanvasNodePromptPanelProps = {
     node: CanvasNodeData;
     isRunning: boolean;
-    onPromptChange: (nodeId: string, prompt: string) => void;
+    onPromptChange: (nodeId: string, prompt: string, ranges?: VideoRange[]) => void;
     onConfigChange: (nodeId: string, patch: Partial<CanvasNodeData["metadata"]>) => void;
     onGenerate: (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => void;
     onStop: (nodeId: string) => void;
     mentionReferences?: CanvasResourceReference[];
     connectedNodes?: CanvasNodeData[];
     onDisconnectReference?: (fromNodeId: string, toNodeId: string) => void;
+    movableReferenceIds?: ReadonlySet<string>;
+    onMoveReference?: (nodeId: string, movedId: string, targetId: string) => void;
     onStartReferenceSelection?: (nodeId: string) => void;
     videoFrameOptions?: CanvasVideoFrameOption[];
     videoResourceOptions?: CanvasVideoResourceOption[];
     onImageSettingsOpenChange?: (open: boolean) => void;
 };
 
-export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfigChange, onGenerate, onStop, mentionReferences = [], connectedNodes = [], videoFrameOptions = [], videoResourceOptions = [], onDisconnectReference, onStartReferenceSelection, onImageSettingsOpenChange }: CanvasNodePromptPanelProps) {
+export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfigChange, onGenerate, onStop, mentionReferences = [], connectedNodes = [], videoFrameOptions = [], videoResourceOptions = [], onDisconnectReference, movableReferenceIds, onMoveReference, onStartReferenceSelection, onImageSettingsOpenChange }: CanvasNodePromptPanelProps) {
     const globalConfig = useEffectiveConfig();
     const ssoMode = useConfigStore((state) => state.publicSettings?.auth?.newapiSso !== false);
     const modelCosts = useConfigStore((state) => state.publicSettings?.modelChannel.modelCosts);
@@ -53,7 +65,8 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
     const config = buildNodeConfig(globalConfig, node, mode);
     const { data: autodlWorkflow } = useAutoDLWorkflow(config, mode === "video" ? config.model : "");
     const isPanorama = isPanoramaNodeType(node.type);
-    const mediaLoading = (isCanvasImageNodeType(node.type) || node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio) && node.metadata?.status === "loading";
+    const textOverwrite = node.type === CanvasNodeType.Text && globalConfig.nodeRegenerateBehavior === "overwrite" && Boolean(node.metadata?.clientTaskId);
+    const mediaLoading = (isCanvasImageNodeType(node.type) || node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio || textOverwrite) && node.metadata?.status === "loading";
     const isStopping = node.metadata?.status === "stopping";
     const stopFailed = isStopping && Boolean(node.metadata?.errorDetails);
     const canStop = Boolean(node.metadata?.clientTaskId) && !node.metadata?.isBatchRoot && (mediaLoading || stopFailed);
@@ -64,50 +77,106 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
     const sourcePrompt = isPanorama ? node.metadata?.panoramaSourcePrompt || "" : node.metadata?.prompt || "";
     const [prompt, setPrompt] = useState(sourcePrompt);
     const [expanded, setExpanded] = useState(false);
+    const [videoMeta, setVideoMeta] = useState<{ src?: string; duration: number }>({ duration: 0 });
+    const promptInputRef = useRef<HTMLDivElement>(null);
     const workflowRef = node.metadata?.workflowRef;
     const billingModel = workflowRef
         ? `workflow:${workflowRef.scope}:${workflowRef.channelId}:${workflowRef.kind}:${workflowRef.workflowId}`
         : config.model;
-    const credits = requestCreditCost({ channelMode: config.channelMode, modelCosts, model: billingModel, count: mode === "image" ? config.count : 1, seconds: mode === "video" ? config.videoSeconds : undefined });
+    const credits = requestCreditCost({ channelMode: config.channelMode, modelCosts, model: billingModel, resolution: mode === "video" ? config.vquality : undefined, count: mode === "image" ? config.count : 1, seconds: mode === "video" ? config.videoSeconds : undefined });
 
     useEffect(() => {
         setPrompt(sourcePrompt);
     }, [node.id, sourcePrompt]);
 
-    useEffect(() => {
-        if (node.metadata?.status === "stopped") setPrompt("");
-    }, [node.id, node.metadata?.status]);
-
-    const updatePrompt = (value: string) => {
+    const videoEdit = node.metadata?.videoEdit;
+    const original = videoEdit ? connectedNodes.find((item) => item.type === CanvasNodeType.Video)?.metadata : undefined;
+    const video = original;
+    const hasNodeVideo = Boolean(videoEdit?.content && video?.content && (videoEdit.storageKey || videoEdit.content) === (video.storageKey || video.content))
+        && !["loading", "stopping"].includes(node.metadata?.status || "");
+    const videoDuration = videoMeta.src === video?.content ? videoMeta.duration : 0;
+    const ranges = node.metadata?.videoRanges ?? NO_RANGES;
+    const updatePrompt = (value: string, nextRanges?: VideoRange[]) => {
+        const merged = videoEdit ? mergeTypedVideoRanges(value, nextRanges ?? NO_RANGES, videoDuration) : nextRanges;
         setPrompt(value);
-        onPromptChange(node.id, value);
+        onPromptChange(node.id, value, merged?.length ? merged : undefined);
     };
 
-    const canSubmit = node.metadata?.status === "stopped" || Boolean(prompt.trim()) || (mode !== "text" && Boolean(node.metadata?.workflowRef)) || (mode === "video" && isAutoDLConfig(config) && getAutoDLCapabilities(autodlWorkflow)?.promptRequired === false) || (isPanorama && (hasImageContent || mentionReferences.length > 0));
+    useEffect(() => {
+        if (!videoEdit || !videoDuration) return;
+        const next = mergeTypedVideoRanges(prompt, ranges, videoDuration);
+        if (next.length !== ranges.length || next.some((item, i) => item !== ranges[i])) onPromptChange(node.id, prompt, next.length ? next : undefined);
+    }, [videoDuration]);
+
+    const canSubmit = (!videoEdit || Boolean(original?.content)) && (node.metadata?.status === "stopped" || Boolean(prompt.trim()) || (mode !== "text" && Boolean(node.metadata?.workflowRef)) || (mode === "video" && isAutoDLConfig(config) && getAutoDLCapabilities(autodlWorkflow)?.promptRequired === false) || (isPanorama && (hasImageContent || mentionReferences.length > 0)));
 
     const submit = () => {
         const text = prompt.trim();
         if (!canSubmit || generating || isStopping) return;
+        if (videoEdit && prompt !== text) {
+            const removed = prompt.length - prompt.trimStart().length;
+            updatePrompt(text, ranges.map((range) => ({ ...range, offset: range.offset - removed })));
+        }
         onGenerate(node.id, mode, text);
-        if (!isPanorama) setPrompt("");
     };
+
+    const panelStyle = { background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text };
 
     return (
         <div
             data-canvas-no-zoom
-            className="rounded-2xl border p-3 shadow-2xl backdrop-blur"
-            style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
             onMouseDown={(event) => event.stopPropagation()}
             onPointerDown={(event) => event.stopPropagation()}
             onWheel={(event) => event.stopPropagation()}
         >
-            <CanvasNodeReferenceBar nodeId={node.id} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onStartSelection={onStartReferenceSelection} />
+            {videoEdit && video?.content && (
+                <div className="mb-4 rounded-xl border py-1 pl-1 pr-4 shadow-2xl backdrop-blur" style={panelStyle}>
+                <CanvasNodeVideoTrimDialog
+                    key={video.content}
+                    src={video.content}
+                    storageKey={video.storageKey}
+                    edit={{ ranges, disabled: generating, hasVideo: hasNodeVideo, onDuration: (duration) => setVideoMeta({ src: video?.content, duration }), change(index, range) {
+                        if (generating) return;
+                        const old = ranges[index];
+                        if (!old && range) {
+                            let sep = "";
+                            if (prompt && !prompt.endsWith("\n")) {
+                                if (ranges.length) sep = "\n";
+                                else if (!prompt.endsWith(" ")) sep = " ";
+                            }
+                            const prefix = prompt + sep;
+                            promptInputRef.current?.setAttribute("data-timeline-scroll", "");
+                            updatePrompt(prefix + range.label, [...ranges, { ...range, offset: prefix.length }]);
+                            return;
+                        }
+                        if (!old || !prompt.startsWith(old.label, old.offset)) return;
+                        if (range && old.start === range.start && old.end === range.end) return;
+                        const [start, end] = range ? [old.offset, old.offset + old.label.length] : videoRangeDeleteSpan(prompt, old);
+                        const label = range?.label ?? "";
+                        const delta = label.length - (end - start);
+                        const next = ranges.map((item) => item.offset < old.offset + old.label.length ? item : { ...item, offset: item.offset + delta });
+                        if (range) {
+                            next[index] = { ...range, offset: start };
+                            promptInputRef.current?.setAttribute("data-timeline-scroll", "");
+                        } else {
+                            next.splice(index, 1);
+                        }
+                        updatePrompt(prompt.slice(0, start) + label + prompt.slice(end), next);
+                    } }}
+                />
+                </div>
+            )}
+            <div className="rounded-2xl border p-3 shadow-2xl backdrop-blur" style={panelStyle}>
+            <CanvasNodeReferenceBar nodeId={node.id} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} movableIds={movableReferenceIds} onMove={onMoveReference} onStartSelection={onStartReferenceSelection} />
             <CanvasPromptChipInput
+                key={videoEdit ? "videoEdit" : "prompt"}
+                videoRanges={videoEdit && !expanded ? ranges : undefined}
+                inputRef={promptInputRef}
                 value={prompt}
                 references={mentionReferences}
                 onChange={updatePrompt}
                 onSubmit={submit}
-                className="thin-scrollbar h-40 w-full resize-none rounded-xl px-3 py-2 text-sm leading-5 outline-none"
+                className="thin-scrollbar h-32 w-full resize-none rounded-xl px-3 py-2 text-sm leading-5 outline-none"
                 style={{ background: "transparent", color: theme.node.text }}
                 placeholder={isPanorama ? "描述想生成的全景，或上传/连接图片作为参考" : promptPlaceholder(mode, hasImageContent, hasTextContent)}
             />
@@ -144,10 +213,11 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
                     ) : (
                         <ModelPicker config={config} value={config.model} channelId={config.textChannelId} onChange={(model, channelId) => onConfigChange(node.id, { model, channelId })} capability="text" onMissingConfig={() => openConfigDialog(true)} />
                     )}
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
                     {mode === "video" || (mode === "image" && !isPanorama) ? (
                         <CanvasCameraControl value={node.metadata?.cameraControl} onChange={(cameraControl) => onConfigChange(node.id, { cameraControl })} buttonClassName="!h-10 !min-w-[92px] !justify-start !rounded-full !px-3" />
                     ) : null}
-                </div>
                 <Button
                     type="primary"
                     danger={showStop}
@@ -166,11 +236,14 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
                         </span> : null}
                     </span>
                 </Button>
+                </div>
             </div>
             <Modal title="编辑提示词" open={expanded} centered width={760} footer={null} onCancel={() => setExpanded(false)} destroyOnHidden>
                 <div data-canvas-no-zoom className="pt-2" onWheelCapture={(event) => event.stopPropagation()}>
-                    <CanvasNodeReferenceBar nodeId={node.id} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onStartSelection={(nodeId) => { setExpanded(false); onStartReferenceSelection?.(nodeId); }} />
+                    <CanvasNodeReferenceBar nodeId={node.id} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} movableIds={movableReferenceIds} onMove={onMoveReference} onStartSelection={(nodeId) => { setExpanded(false); onStartReferenceSelection?.(nodeId); }} />
                     <CanvasPromptChipInput
+                        key={videoEdit ? "videoEdit" : "prompt"}
+                        videoRanges={videoEdit ? ranges : undefined}
                         value={prompt}
                         references={mentionReferences}
                         onChange={updatePrompt}
@@ -180,6 +253,7 @@ export function CanvasNodePromptPanel({ node, isRunning, onPromptChange, onConfi
                     />
                 </div>
             </Modal>
+            </div>
         </div>
     );
 }
@@ -230,6 +304,12 @@ function buildNodeConfig(globalConfig: AiConfig, node: CanvasNodeData, mode: Can
         mimoTtsFormat: node.metadata?.mimoTtsFormat || globalConfig.mimoTtsFormat || defaultConfig.mimoTtsFormat,
         mimoVoiceDesignPrompt: node.metadata?.mimoVoiceDesignPrompt || globalConfig.mimoVoiceDesignPrompt || defaultConfig.mimoVoiceDesignPrompt,
         geminiTtsVoice: node.metadata?.geminiTtsVoice || globalConfig.geminiTtsVoice || defaultConfig.geminiTtsVoice,
+        miniMaxTtsVoice: node.metadata?.miniMaxTtsVoice || globalConfig.miniMaxTtsVoice || defaultConfig.miniMaxTtsVoice,
+        miniMaxTtsFormat: node.metadata?.miniMaxTtsFormat || globalConfig.miniMaxTtsFormat || defaultConfig.miniMaxTtsFormat,
+        miniMaxTtsSpeed: node.metadata?.miniMaxTtsSpeed || globalConfig.miniMaxTtsSpeed || defaultConfig.miniMaxTtsSpeed,
+        ucloudTtsVoice: node.metadata?.ucloudTtsVoice || globalConfig.ucloudTtsVoice || defaultConfig.ucloudTtsVoice,
+        ucloudTtsLanguage: node.metadata?.ucloudTtsLanguage || globalConfig.ucloudTtsLanguage || defaultConfig.ucloudTtsLanguage,
+        ucloudTtsSpeed: node.metadata?.ucloudTtsSpeed || globalConfig.ucloudTtsSpeed || defaultConfig.ucloudTtsSpeed,
         count: String(node.metadata?.count || (mode === "image" ? globalConfig.canvasImageCount || globalConfig.count : globalConfig.count) || defaultConfig.count),
     };
 }
@@ -255,4 +335,22 @@ function videoConfigPatch(key: keyof AiConfig, value: string) {
 
 function audioConfigPatch(key: CanvasAudioSettingKey, value: string): Partial<CanvasNodeMetadata> {
     return { [key]: value } as Partial<CanvasNodeMetadata>;
+}
+
+const VIDEO_RANGE_PATTERN = /(?<![\d.-])(\d+\.\d{2})-(\d+\.\d{2})(?![\d.-])/g;
+
+function mergeTypedVideoRanges(value: string, existing: VideoRange[], maxDuration: number): VideoRange[] {
+    if (maxDuration <= 0) return existing;
+    const maxCs = Math.floor(maxDuration * 100 + 1e-6);
+    const ranges = existing.filter((item) => Math.round(item.end * 100) <= maxCs);
+    for (const match of value.matchAll(VIDEO_RANGE_PATTERN)) {
+        if (ranges.length >= 5 || match.index === undefined) break;
+        const offset = match.index, endOffset = offset + match[0].length;
+        if (existing.some((item) => offset < item.offset + item.label.length && endOffset > item.offset)) continue;
+        const startCs = Math.round(Number(match[1]) * 100), endCs = Math.round(Number(match[2]) * 100);
+        const start = startCs / 100, end = endCs / 100;
+        if (endCs - startCs < 50 || endCs > maxCs || ranges.some((item) => start < item.end && end > item.start)) continue;
+        ranges.push({ offset, label: match[0], start, end });
+    }
+    return ranges.sort((a, b) => a.offset - b.offset);
 }

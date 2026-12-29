@@ -17,6 +17,7 @@ export type StorageObjectInfo = {
     mimeType: string;
     bytes: number;
     direct: boolean;
+    managedDelete?: boolean;
 };
 
 export function getStorageObjectInfo(id: string) {
@@ -30,7 +31,7 @@ export function signFileUrls(token: string, ids: string[]) {
 
 export function registerDirectStorageObject(
     token: string,
-    payload: { provider: UserWebDAVStorageProvider; objectKey: string; mimeType: string; bytes: number },
+    payload: { studio?: string; provider: UserWebDAVStorageProvider; objectKey: string; mimeType: string; bytes: number },
 ) {
     return apiPost<RegisteredStorageObject>("/api/v1/files/direct", payload, token);
 }

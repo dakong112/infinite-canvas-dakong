@@ -1,6 +1,9 @@
 import { ArrowLeft, ArrowRight, Plus, BookOpen, ClipboardPaste, FolderPlus, Music2, PanelBottom, PanelLeft, Sparkles, Trash2, Upload, VideoIcon } from "lucide-react";
 import { App, Button, Input, Switch, Tag } from "antd";
 import { useEffect, useRef, type ReactNode } from "react";
+import { useQueries } from "@tanstack/react-query";
+import { resolveImageUrl } from "@/services/image-storage";
+import { resolveMediaUrl } from "@/services/file-storage";
 
 import { AiPromptWriterButton } from "@/app/(user)/video/components/ai-prompt-writer-button";
 import { ModelPicker } from "@/components/model-picker";
@@ -66,10 +69,6 @@ const TEXT = {
 
 export function KlingV26WorkbenchPanel({
     isKlingV3,
-    klingProvider = "apimart",
-    klingOmniVariant = "",
-    referenceVideoCount = 0,
-    referenceVideoSection,
     currentLayout,
     prompt,
     negativePrompt,
@@ -102,10 +101,6 @@ export function KlingV26WorkbenchPanel({
     onGenerate,
 }: {
     isKlingV3: boolean;
-    klingProvider?: "apimart" | "kie";
-    klingOmniVariant?: string;
-    referenceVideoCount?: number;
-    referenceVideoSection?: ReactNode;
     currentLayout: WorkbenchLayout;
     prompt: string;
     negativePrompt: string;
@@ -122,7 +117,7 @@ export function KlingV26WorkbenchPanel({
     onLayoutChange: (layout: WorkbenchLayout) => void;
     onPromptChange: (value: string) => void;
     onNegativePromptChange: (value: string) => void;
-    onOpenPromptLibrary: () => void;
+    onOpenPromptLibrary: (target?: "prompt" | "image" | "firstFrame" | "lastFrame") => void;
     onOpenAssetPicker: (target?: AssetPickerTarget) => void;
     onPastePrompt: () => void;
     onClearPrompt: () => void;
@@ -142,14 +137,8 @@ export function KlingV26WorkbenchPanel({
     const seconds = isKlingV3 ? String(config.videoSeconds ?? "") : config.videoSeconds === "10" ? "10" : "5";
     const ratio = klingRatioValue(config.size);
     const generateAudio = boolConfig(config.videoGenerateAudio, false);
-    const isKIEKlingV3 = isKlingV3 && klingProvider === "kie";
-    const supportsMultiShot = klingOmniVariant !== "transformation";
-    const supportsSmartShots = !isKIEKlingV3 || klingOmniVariant === "text-to-video" || klingOmniVariant === "image-to-video";
-    const showsReferenceImages = klingOmniVariant !== "text-to-video";
-    const showsElements = klingOmniVariant !== "transformation";
-    const usesFrameImages = !klingOmniVariant || klingOmniVariant === "image-to-video";
-    const audioDisabled = (!isKlingV3 && (mode !== "pro" || references.length > 1)) || (klingOmniVariant === "reference-to-video" && referenceVideoCount > 0);
-    const multiShot = isKlingV3 && supportsMultiShot && boolConfig(config.videoMultiShot, false);
+    const audioDisabled = !isKlingV3 && (mode !== "pro" || references.length > 1);
+    const multiShot = isKlingV3 && boolConfig(config.videoMultiShot, false);
     const shotType = config.videoShotType === "customize" ? "customize" : "intelligence";
     const multiPrompts = normalizeMultiPrompts(config.videoMultiPrompt);
     const elementList = normalizeElementList(config.videoElementList);
@@ -173,7 +162,7 @@ export function KlingV26WorkbenchPanel({
 
     const setMultiShot = (checked: boolean) => {
         updateConfig("videoMultiShot", String(checked));
-        if (checked && supportsSmartShots && !config.videoShotType) updateConfig("videoShotType", "intelligence");
+        if (checked && !config.videoShotType) updateConfig("videoShotType", "intelligence");
         if (checked && !config.videoMultiPrompt?.length) updateConfig("videoMultiPrompt", defaultMultiPrompts());
     };
 
@@ -242,7 +231,7 @@ export function KlingV26WorkbenchPanel({
                 <KlingHeader currentLayout={currentLayout} onLayoutChange={onLayoutChange} />
             </div>
             <div className="thin-scrollbar min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-3">
-                {isKlingV3 && supportsMultiShot ? (
+                {isKlingV3 ? (
                     <KlingSection title={TEXT.multiShotTitle}>
                         <div className="grid gap-2 rounded-xl border border-stone-200 p-2.5 dark:border-stone-800">
                             <div className="flex h-8 items-center justify-between gap-3">
@@ -257,14 +246,14 @@ export function KlingV26WorkbenchPanel({
                         <div className="flex flex-wrap gap-1">
                             <Button size="small" icon={<ClipboardPaste className="size-3.5" />} onClick={onPastePrompt}>{TEXT.pastePrompt}</Button>
                             <Button size="small" icon={<Trash2 className="size-3.5" />} onClick={onClearPrompt}>{TEXT.clear}</Button>
-                            <Button size="small" icon={<BookOpen className="size-3.5" />} onClick={onOpenPromptLibrary}>{TEXT.promptLibrary}</Button>
+                            <Button size="small" icon={<BookOpen className="size-3.5" />} onClick={() => onOpenPromptLibrary("prompt")}>{TEXT.promptLibrary}</Button>
                             <Button size="small" icon={<FolderPlus className="size-3.5" />} onClick={() => onOpenAssetPicker()}>{TEXT.assets}</Button>
                             <AiPromptWriterButton small prompt={prompt} images={references} onPromptChange={onPromptChange} />
                         </div>
                         <Input.TextArea value={prompt} onChange={(event) => onPromptChange(event.target.value)} rows={6} placeholder={TEXT.promptPlaceholder} />
                     </div>
                 </KlingSection>
-                {!isKIEKlingV3 ? <KlingSection title={TEXT.negativePrompt}>
+                <KlingSection title={TEXT.negativePrompt}>
                     <div className="space-y-2">
                         <div className="flex flex-wrap gap-1">
                             <Button size="small" icon={<ClipboardPaste className="size-3.5" />} onClick={() => void pasteNegativePrompt()}>{TEXT.pastePrompt}</Button>
@@ -272,19 +261,19 @@ export function KlingV26WorkbenchPanel({
                         </div>
                         <Input.TextArea value={negativePrompt} onChange={(event) => onNegativePromptChange(event.target.value)} rows={4} placeholder={TEXT.negativePlaceholder} />
                     </div>
-                </KlingSection> : null}
-                {showsReferenceImages ? <KlingSection title={usesFrameImages ? TEXT.referenceImage : "参考图"} count={references.length}>
+                </KlingSection>
+                <KlingSection title={TEXT.referenceImage} count={references.length}>
                     <div className="space-y-2">
                         <div className="flex flex-wrap gap-1">
                             <Button size="small" icon={<ClipboardPaste className="size-3.5" />} onClick={onPasteReferences}>{TEXT.clipboard}</Button>
                             <Button size="small" icon={<Upload className="size-3.5" />} onClick={onUploadReferences}>{TEXT.upload}</Button>
                             <Button size="small" icon={<FolderPlus className="size-3.5" />} onClick={() => onOpenAssetPicker("image")}>{TEXT.chooseAsset}</Button>
+                            <Button size="small" icon={<BookOpen className="size-3.5" />} onClick={() => onOpenPromptLibrary("image")}>从提示词库选择</Button>
                         </div>
-                        <KlingReferenceImageStrip references={references} emptyText={usesFrameImages ? TEXT.emptyImages : "暂无参考图"} onRemoveReference={onRemoveReference} onMoveReference={onMoveReference} />
+                        <KlingReferenceImageStrip references={references} emptyText={TEXT.emptyImages} onRemoveReference={onRemoveReference} onMoveReference={onMoveReference} />
                     </div>
-                </KlingSection> : null}
-                {referenceVideoSection ? <KlingSection title="参考视频" count={referenceVideoCount}>{referenceVideoSection}</KlingSection> : null}
-                {isKlingV3 && showsElements ? (
+                </KlingSection>
+                {isKlingV3 ? (
                     <KlingElementListSection
                         items={elementList}
                         onAddElement={addElement}
@@ -297,12 +286,12 @@ export function KlingV26WorkbenchPanel({
                         onMoveElementReference={onMoveElementReference}
                     />
                 ) : null}
-                {multiShot && supportsSmartShots ? (
+                {multiShot ? (
                     <KlingSection title={TEXT.shotType}>
                         <OptionGrid columns={2} options={[{ value: "customize", label: TEXT.shotCustom }, { value: "intelligence", label: TEXT.shotSmart }]} value={shotType} onChange={(value) => updateConfig("videoShotType", value)} />
                     </KlingSection>
                 ) : null}
-                {multiShot && (!supportsSmartShots || shotType === "customize") ? multiPrompts.map((item, index) => (
+                {multiShot && shotType === "customize" ? multiPrompts.map((item, index) => (
                     <KlingSection key={index} title={TEXT.shotPrompt + (index + 1)} extra={
                         <div className="flex items-center gap-1">
                             <Button size="small" type="text" title={TEXT.addShot} className="!h-6 !w-6 !p-0" icon={<Plus className="size-3.5" />} onClick={addMultiPrompt} />
@@ -450,11 +439,16 @@ function KlingElementListSection({ items, onAddElement, onRemoveElement, onUpdat
 }
 
 function KlingElementReferenceStrip({ references, onRemoveReference, onMoveReference }: { references: VideoElementReference[]; onRemoveReference: (id: string) => void; onMoveReference: (index: number, offset: number) => void }) {
+    const previews = useQueries({ queries: references.map(r => ({
+        queryKey: ["element-preview", r.kind, r.storageKey, r.id],
+        enabled: !!r.storageKey && r.kind !== "audio" && /^(blob:|$)/.test(r.dataUrl || r.url || ""),
+        queryFn: () => r.kind === "image" ? resolveImageUrl(r.storageKey) : resolveMediaUrl(r.storageKey),
+    })) });
     return (
         <div className="hover-scrollbar hover-scrollbar-hint flex w-full min-w-0 max-w-full gap-2 overflow-x-scroll overflow-y-hidden min-h-24 rounded-lg border border-dashed border-stone-300 p-2 pb-3 overscroll-x-contain dark:border-stone-700">
             {references.map((item, index) => (
                 <div key={item.id} className="group relative size-20 shrink-0 overflow-hidden rounded-md border border-stone-200 bg-stone-50 dark:border-stone-800 dark:bg-stone-900">
-                    {item.kind === "image" ? <img src={item.dataUrl || item.url} alt={item.name} className="size-full object-cover" /> : item.kind === "video" ? <video src={item.url} className="size-full object-cover" muted preload="metadata" /> : <div className="flex size-full flex-col items-center justify-center gap-1 px-1 text-center text-xs text-stone-500"><Music2 className="size-5" /><span className="line-clamp-2">{item.name}</span></div>}
+                    {item.kind === "image" ? <img src={previews[index].data || item.dataUrl || item.url} alt={item.name} className="size-full object-cover" /> : item.kind === "video" ? <video src={previews[index].data || item.url} className="size-full object-cover" muted preload="metadata" /> : <div className="flex size-full flex-col items-center justify-center gap-1 px-1 text-center text-xs text-stone-500"><Music2 className="size-5" /><span className="line-clamp-2">{item.name}</span></div>}
                     {item.kind === "video" ? <VideoIcon className="absolute bottom-1 left-1 size-3.5 text-white drop-shadow" /> : null}
                     <span className="absolute left-1 top-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-medium text-white">{index + 1}</span>
                     <KlingReferenceOrderButtons index={index} total={references.length} onMove={(offset) => onMoveReference(index, offset)} />

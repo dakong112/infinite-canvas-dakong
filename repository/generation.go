@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -20,18 +21,13 @@ var ActiveGenerationStatuses = []string{model.GenerationStatusQueued, model.Gene
 
 // CreateGenerationBatch stores a batch and its jobs in one transaction.
 func CreateGenerationBatch(batch model.GenerationBatch, jobs []model.GenerationJob) error {
-	db, err := DB()
-	if err != nil {
-		return err
-	}
-	return db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(&batch).Error; err != nil {
-			return err
-		}
-		if len(jobs) == 0 {
-			return nil
-		}
-		return tx.Create(&jobs).Error
+	return mediaTx("", func(tx *gorm.DB, refs map[string]string) error {
+		if err := tx.Create(&batch).Error; err != nil { return err }
+		refs["batch:"+batch.ID] = batch.ContextJSON
+		if len(jobs) == 0 { return nil }
+		if err := tx.Create(&jobs).Error; err != nil { return err }
+		for _, job := range jobs { holdGenerationMedia(refs, job) }
+		return nil
 	})
 }
 
@@ -40,11 +36,11 @@ func CreateGenerationJobs(jobs []model.GenerationJob) error {
 	if len(jobs) == 0 {
 		return nil
 	}
-	db, err := DB()
-	if err != nil {
-		return err
-	}
-	return db.Create(&jobs).Error
+	return mediaTx("", func(tx *gorm.DB, refs map[string]string) error {
+		if err := tx.Create(&jobs).Error; err != nil { return err }
+		for _, job := range jobs { holdGenerationMedia(refs, job) }
+		return nil
+	})
 }
 
 // ownedBy scopes rows to an owner (service.SpaceOwner): a team space id ("team:<id>") matches every
@@ -71,14 +67,14 @@ func GetUserGenerationBatch(owner string, id string) (model.GenerationBatch, boo
 
 // UpdateGenerationBatchContext writes new state only if nobody else wrote since version was read.
 func UpdateGenerationBatchContext(userID string, id string, version int, contextJSON string) (bool, error) {
-	db, err := DB()
-	if err != nil {
-		return false, err
-	}
-	update := db.Model(&model.GenerationBatch{}).
-		Where("user_id = ? AND id = ? AND version = ?", userID, id, version).
-		Updates(map[string]any{"context_json": contextJSON, "version": version + 1})
-	return update.Error == nil && update.RowsAffected == 1, update.Error
+	updated := false
+	err := mediaTx("", func(tx *gorm.DB, refs map[string]string) error {
+		result := tx.Model(&model.GenerationBatch{}).Where("user_id = ? AND id = ? AND version = ?", userID, id, version).Updates(map[string]any{"context_json": contextJSON, "version": version + 1})
+		updated = result.RowsAffected == 1
+		if result.Error == nil && updated { refs["batch:"+id] = contextJSON }
+		return result.Error
+	})
+	return updated && err == nil, err
 }
 
 func ListUserGenerationBatches(owner string, source string, limit int) ([]model.GenerationBatch, error) {
@@ -168,14 +164,35 @@ func RenewGenerationLease(id string, leaseToken string, leaseUntil time.Time) (b
 
 // FinishGenerationJob writes an attempt's outcome if the caller still holds the lease.
 func FinishGenerationJob(id string, leaseToken string, values map[string]any) (bool, error) {
-	db, err := DB()
-	if err != nil {
-		return false, err
-	}
-	update := db.Model(&model.GenerationJob{}).
-		Where("id = ? AND lease_token = ? AND status = ?", id, leaseToken, model.GenerationStatusRunning).
-		Updates(waivePendingFee(values))
-	return update.RowsAffected == 1, update.Error
+	return updateGenerationJobMedia(values, "id = ? AND lease_token = ? AND status = ?", id, leaseToken, model.GenerationStatusRunning)
+}
+
+// Job references survive retries and are released when the work is deleted or expires.
+func holdGenerationMedia(refs map[string]string, job model.GenerationJob) {
+    keys := make([]string, 0, len(job.InputFileIDs)+1)
+    for _, id := range job.InputFileIDs { keys = append(keys, "server:"+id) }
+    if job.OutputFileID != "" { keys = append(keys, "server:"+job.OutputFileID) }
+    raw, _ := json.Marshal(map[string]any{"storageKey": keys})
+    refs["generation:"+job.ID] = string(raw)
+}
+
+func updateGenerationJobMedia(values map[string]any, where string, args ...any) (bool, error) {
+    updated := false
+    err := mediaTx("", func(tx *gorm.DB, refs map[string]string) error {
+        var job model.GenerationJob
+        err := tx.Clauses(storageLock).Where(where, args...).Where("deleted_at IS NULL").First(&job).Error
+        if errors.Is(err, gorm.ErrRecordNotFound) { return nil }
+        if err != nil { return err }
+        result := tx.Model(&job).Updates(waivePendingFee(values))
+        if result.Error != nil { return result.Error }
+        updated = result.RowsAffected == 1
+        if updated {
+            if id, ok := values["output_file_id"].(string); ok { job.OutputFileID = id }
+            holdGenerationMedia(refs, job)
+        }
+        return nil
+    })
+    return updated && err == nil, err
 }
 
 // waivePendingFee drops a still-pending template fee when the job ends without a result.
@@ -350,11 +367,11 @@ func ListExpiredGenerationJobs(now time.Time, limit int) ([]model.GenerationJob,
 
 // ponytail: soft-deleted rows stay for audit; hard-delete them in bulk once the table grows large.
 func MarkGenerationJobDeleted(id string, now time.Time) error {
-	db, err := DB()
-	if err != nil {
-		return err
-	}
-	return db.Model(&model.GenerationJob{}).Where("id = ?", id).Update("deleted_at", now).Error
+	return mediaTx("", func(tx *gorm.DB, refs map[string]string) error {
+		if err := tx.Model(&model.GenerationJob{}).Where("id = ?", id).Update("deleted_at", now).Error; err != nil { return err }
+		refs["generation:"+id] = ""
+		return nil
+	})
 }
 
 // CountUserActiveGenerationJobs counts a user's queued and running jobs.
@@ -396,10 +413,5 @@ func ClaimPollingGenerationJobs(now time.Time, leaseUntil time.Time, limit int) 
 
 // UpdatePollingGenerationJob records a poll outcome if the job is still polling (not cancelled meanwhile).
 func UpdatePollingGenerationJob(id string, values map[string]any) (bool, error) {
-	db, err := DB()
-	if err != nil {
-		return false, err
-	}
-	update := db.Model(&model.GenerationJob{}).Where("id = ? AND status = ?", id, model.GenerationStatusPolling).Updates(waivePendingFee(values))
-	return update.RowsAffected == 1, update.Error
+	return updateGenerationJobMedia(values, "id = ? AND status = ?", id, model.GenerationStatusPolling)
 }

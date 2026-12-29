@@ -235,13 +235,13 @@ func normalizePublicSettingWithChannels(setting model.PublicSetting, channels []
 		setting.ModelChannel.Channels = []model.PublicModelChannelInfo{}
 	}
 	if strings.TrimSpace(setting.ModelChannel.SystemPrompts.Image) == "" {
-		setting.ModelChannel.SystemPrompts.Image = firstNonEmpty(setting.ModelChannel.SystemPrompt, DefaultSystemPrompts().Image)
+		setting.ModelChannel.SystemPrompts.Image = DefaultSystemPrompts().Image
 	}
 	if strings.TrimSpace(setting.ModelChannel.SystemPrompts.Video) == "" {
 		setting.ModelChannel.SystemPrompts.Video = DefaultSystemPrompts().Video
 	}
 	if strings.TrimSpace(setting.ModelChannel.SystemPrompts.Text) == "" {
-		setting.ModelChannel.SystemPrompts.Text = firstNonEmpty(setting.ModelChannel.SystemPrompt, DefaultSystemPrompts().Text)
+		setting.ModelChannel.SystemPrompts.Text = DefaultSystemPrompts().Text
 	}
 	if strings.TrimSpace(setting.ModelChannel.SystemPrompts.Workflow) == "" {
 		setting.ModelChannel.SystemPrompts.Workflow = DefaultSystemPrompts().Workflow
@@ -251,6 +251,7 @@ func normalizePublicSettingWithChannels(setting model.PublicSetting, channels []
 	}
 	for i := range setting.ModelChannel.ModelCosts {
 		setting.ModelChannel.ModelCosts[i].Model = strings.TrimSpace(setting.ModelChannel.ModelCosts[i].Model)
+		setting.ModelChannel.ModelCosts[i].Resolution = strings.TrimSpace(setting.ModelChannel.ModelCosts[i].Resolution)
 		if setting.ModelChannel.ModelCosts[i].Credits < 0 {
 			setting.ModelChannel.ModelCosts[i].Credits = 0
 		}
@@ -341,7 +342,7 @@ func normalizeImageExamples(examples map[string]model.ImageToolExamples) map[str
 	return out
 }
 
-func ModelCost(modelName string) (float64, error) {
+func ModelCost(modelName string, resolutions ...string) (float64, error) {
 	// ponytail: new-api bills every call in SSO mode; local credits stay for non-SSO deployments.
 	if NewapiSSOEnabled() {
 		return 0, nil
@@ -351,12 +352,24 @@ func ModelCost(modelName string) (float64, error) {
 		return 0, err
 	}
 	modelName = strings.TrimSpace(modelName)
+	resolution := ""
+	if len(resolutions) > 0 {
+		resolution = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(resolutions[0])), "p")
+	}
+	defaultCredits := 0.0
 	for _, item := range normalizePublicSetting(settings.Public).ModelChannel.ModelCosts {
-		if item.Model == modelName {
+		if item.Model != modelName {
+			continue
+		}
+		if item.Resolution == "" {
+			defaultCredits = item.Credits
+			continue
+		}
+		if strings.TrimSuffix(strings.ToLower(item.Resolution), "p") == resolution {
 			return item.Credits, nil
 		}
 	}
-	return 0, nil
+	return defaultCredits, nil
 }
 
 func normalizePrivateSetting(setting model.PrivateSetting) model.PrivateSetting {
@@ -438,13 +451,13 @@ func keepPrivateAPIKeys(settings *model.Settings, saved model.Settings) {
 			if strings.TrimSpace(settings.Private.Channels[i].APIKey) != "" {
 				continue
 			}
-			if channel, ok := findSavedChannel(settings.Private.Channels[i], saved.Private.Channels, i); ok {
+			if channel, ok := findSavedChannel(settings.Private.Channels[i], saved.Private.Channels); ok {
 				settings.Private.Channels[i].APIKey = channel.APIKey
 			}
 			continue
 		}
 		for _, channel := range saved.Private.Channels {
-			if channel.ID != settings.Private.Channels[i].ID || channel.Protocol != settings.Private.Channels[i].Protocol {
+			if channel.ID != settings.Private.Channels[i].ID || !sameSavedChannelEndpoint(channel, settings.Private.Channels[i]) {
 				continue
 			}
 			if strings.TrimSpace(settings.Private.Channels[i].APIKey) == "" {
@@ -464,14 +477,15 @@ func keepPrivateAuthSecrets(settings *model.Settings, saved model.Settings) {
 	}
 }
 
-func findSavedChannel(channel model.ModelChannel, saved []model.ModelChannel, index int) (model.ModelChannel, bool) {
+func sameSavedChannelEndpoint(a, b model.ModelChannel) bool {
+	return a.Protocol == b.Protocol && normalizeModelChannelBaseURL(a.BaseURL) == normalizeModelChannelBaseURL(b.BaseURL)
+}
+
+func findSavedChannel(channel model.ModelChannel, saved []model.ModelChannel) (model.ModelChannel, bool) {
 	for _, item := range saved {
-		if item.Name == channel.Name && item.BaseURL == channel.BaseURL {
+		if channel.ID != "" && item.ID == channel.ID && sameSavedChannelEndpoint(item, channel) {
 			return item, true
 		}
-	}
-	if index < len(saved) {
-		return saved[index], true
 	}
 	return model.ModelChannel{}, false
 }
@@ -631,7 +645,7 @@ func isVideoModelName(modelName string) bool {
 	if kind := AutoDLModelKind(modelName); kind != "unsupported" {
 		return kind == "video"
 	}
-	return name == "minimax-h3" || strings.Contains(name, "seedance") || strings.Contains(name, "video") || (strings.Contains(name, "sd") && !strings.Contains(name, "sdxl"))
+	return name == "magi-2" || name == "apimart-zoe" || name == "minimax-h3" || strings.Contains(name, "happywan") || strings.Contains(name, "seedance") || strings.Contains(name, "video") || (strings.Contains(name, "sd") && !strings.Contains(name, "sdxl"))
 }
 
 func isImageModelName(modelName string) bool {
@@ -670,26 +684,25 @@ func isWorkflowChannelProtocol(protocol string) bool {
 }
 
 func resolveAdminChannel(index *int, channel model.ModelChannel) (model.ModelChannel, error) {
+	rawID := strings.TrimSpace(channel.ID)
 	resolved := normalizeModelChannel(channel)
-	if strings.TrimSpace(resolved.APIKey) == "" {
+	if rawID != "" {
+		resolved.ID = rawID
+	}
+	if strings.TrimSpace(resolved.APIKey) == "" && rawID != "" {
 		settings, err := repository.GetSettings()
 		if err != nil {
 			return model.ModelChannel{}, err
 		}
 		saved := normalizePrivateSetting(settings.Private).Channels
-		if index != nil && *index >= 0 && *index < len(saved) {
-			if resolved.APIKey == "" {
-				resolved.APIKey = saved[*index].APIKey
-			}
-			if resolved.BaseURL == "" {
-				resolved.BaseURL = saved[*index].BaseURL
-			}
+		if index != nil && *index >= 0 && *index < len(saved) && saved[*index].ID == rawID && sameSavedChannelEndpoint(saved[*index], resolved) {
+			resolved.APIKey = saved[*index].APIKey
 			if resolved.Name == "" {
 				resolved.Name = saved[*index].Name
 			}
 		}
 		if resolved.APIKey == "" {
-			if savedChannel, ok := findSavedChannel(resolved, saved, -1); ok {
+			if savedChannel, ok := findSavedChannel(resolved, saved); ok {
 				resolved.APIKey = savedChannel.APIKey
 			}
 		}
@@ -740,134 +753,6 @@ func fetchOpenAIAdminChannelModels(channel model.ModelChannel) ([]string, error)
 	}
 	sort.Strings(result)
 	return result, nil
-}
-
-func isKIEAdminChannel(channel model.ModelChannel) bool {
-	protocol := strings.ToLower(strings.TrimSpace(channel.Protocol))
-	baseURL := strings.ToLower(strings.TrimSpace(channel.BaseURL))
-	return protocol == "kie" || strings.Contains(baseURL, "kie.ai")
-}
-
-func kieMarketModels() []string {
-	return []string{
-		"bytedance/seedream",
-		"bytedance/seedream-v4-text-to-image",
-		"bytedance/seedream-v4-edit",
-		"seedream/4.5-text-to-image",
-		"seedream/4.5-edit",
-		"seedream/5-lite-text-to-image",
-		"seedream/5-lite-image-to-image",
-		"seedream/5-pro-text-to-image",
-		"seedream/5-pro-image-to-image",
-		"seedream/5-pro-layer-decomposition",
-		"z-image",
-		"nano-banana-2",
-		"nano-banana-2-lite",
-		"google/imagen4-fast",
-		"google/imagen4-ultra",
-		"google/imagen4",
-		"google/nano-banana-edit",
-		"google/nano-banana",
-		"nano-banana-pro",
-		"flux-2/pro-image-to-image",
-		"flux-2/pro-text-to-image",
-		"flux-2/flex-image-to-image",
-		"flux-2/flex-text-to-image",
-		"grok-imagine-image-2-0/text-to-image",
-		"grok-imagine/text-to-image",
-		"grok-imagine/image-to-image",
-		"gpt-image/1.5-text-to-image",
-		"gpt-image/1.5-image-to-image",
-		"gpt-image-2-text-to-image",
-		"gpt-image-2-image-to-image",
-		"topaz/image-upscale",
-		"recraft/remove-background",
-		"recraft/crisp-upscale",
-		"ideogram/character-edit",
-		"ideogram/character-remix",
-		"ideogram/character",
-		"ideogram/v3-text-to-image",
-		"ideogram/v3-edit",
-		"ideogram/v3-remix",
-		"qwen/text-to-image",
-		"qwen/image-to-image",
-		"qwen/image-edit",
-		"qwen2/image-edit",
-		"qwen2/text-to-image",
-		"wan/2-7-image",
-		"wan/2-7-image-pro",
-		"grok-imagine/text-to-video",
-		"grok-imagine/image-to-video",
-		"grok-imagine/upscale",
-		"grok-imagine/extend",
-		"grok-imagine-video-1-5-preview",
-		"minimax-h3/text-to-video",
-		"minimax-h3/image-to-video",
-		"minimax-h3/reference-to-video",
-		"kling-2.6/text-to-video",
-		"kling-2.6/image-to-video",
-		"kling/v2-5-turbo-image-to-video-pro",
-		"kling/v2-5-turbo-text-to-video-pro",
-		"kling/ai-avatar-standard",
-		"kling/ai-avatar-pro",
-		"kling/v2-1-master-image-to-video",
-		"kling/v2-1-master-text-to-video",
-		"kling/v2-1-pro",
-		"kling/v2-1-standard",
-		"kling-2.6/motion-control",
-		"kling-3.0/motion-control",
-		"kling-3.0/video",
-		"kling-3.0-omni/text-to-video",
-		"kling-3.0-omni/image-to-video",
-		"kling-3.0-omni/reference-to-video",
-		"kling-3.0-omni/transformation",
-		"kling/v3-turbo-text-to-video",
-		"kling/v3-turbo-image-to-video",
-		"bytedance/seedance-2",
-		"bytedance/seedance-2-fast",
-		"bytedance/seedance-2-mini",
-		"bytedance/seedance-1.5-pro",
-		"bytedance/v1-pro-fast-image-to-video",
-		"bytedance/v1-pro-image-to-video",
-		"bytedance/v1-pro-text-to-video",
-		"bytedance/v1-lite-image-to-video",
-		"bytedance/v1-lite-text-to-video",
-		"hailuo/2-3-image-to-video-pro",
-		"hailuo/2-3-image-to-video-standard",
-		"hailuo/02-text-to-video-pro",
-		"hailuo/02-image-to-video-pro",
-		"hailuo/02-text-to-video-standard",
-		"hailuo/02-image-to-video-standard",
-		"wan/2-2-a14b-image-to-video-turbo",
-		"wan/2-2-a14b-speech-to-video-turbo",
-		"wan/2-2-a14b-text-to-video-turbo",
-		"wan/2-2-animate-move",
-		"wan/2-2-animate-replace",
-		"wan/2-6-image-to-video",
-		"wan/2-6-text-to-video",
-		"wan/2-6-video-to-video",
-		"wan/2-6-flash-image-to-video",
-		"wan/2-6-flash-video-to-video",
-		"wan/2-5-image-to-video",
-		"wan/2-5-text-to-video",
-		"wan/2-7-text-to-video",
-		"wan/2-7-image-to-video",
-		"wan/2-7-videoedit",
-		"wan/2-7-r2v",
-		"topaz/video-upscale",
-		"infinitalk/from-audio",
-		"happyhorse/text-to-video",
-		"happyhorse/image-to-video",
-		"happyhorse/reference-to-video",
-		"happyhorse/video-edit",
-		"happyhorse-1-1/text-to-video",
-		"happyhorse-1-1/image-to-video",
-		"happyhorse-1-1/reference-to-video",
-		"happyhorse-1-1/text-to-video",
-		"happyhorse-1-1/image-to-video",
-		"happyhorse-1-1/reference-to-video",
-		"gemini-omni-video",
-	}
 }
 
 func testAdminChannelModel(channel model.ModelChannel, modelName string) (string, error) {
@@ -1129,36 +1014,31 @@ func (err safeMessageError) SafeMessage() string {
 	return err.message
 }
 
+func inheritSavedStorageSecrets(target *model.StorageProvider, saved model.StorageProvider) {
+	if saved.Type != target.Type || saved.Endpoint != target.Endpoint {
+		return
+	}
+	if target.Type == model.StorageProviderTypeS3 && saved.Bucket == target.Bucket && saved.AccessKeyID == target.AccessKeyID && strings.TrimSpace(target.SecretAccessKey) == "" {
+		target.SecretAccessKey = saved.SecretAccessKey
+	}
+	if target.Type == model.StorageProviderTypeWebDAV && saved.Username == target.Username && strings.TrimSpace(target.Password) == "" {
+		target.Password = saved.Password
+	}
+}
+
 func keepPrivateStorageSecrets(settings *model.Settings, saved model.Settings) {
 	for i := range settings.Private.Storage.Providers {
 		current := &settings.Private.Storage.Providers[i]
 		if strings.TrimSpace(current.SecretAccessKey) != "" && strings.TrimSpace(current.Password) != "" {
 			continue
 		}
-		if provider, ok := findSavedStorageProvider(*current, saved.Private.Storage.Providers, i); ok {
-			if strings.TrimSpace(current.SecretAccessKey) == "" {
-				current.SecretAccessKey = provider.SecretAccessKey
-			}
-			if strings.TrimSpace(current.Password) == "" {
-				current.Password = provider.Password
+		for _, item := range saved.Private.Storage.Providers {
+			if current.ID != "" && item.ID == current.ID {
+				inheritSavedStorageSecrets(current, item)
+				break
 			}
 		}
 	}
-}
-
-func findSavedStorageProvider(provider model.StorageProvider, saved []model.StorageProvider, index int) (model.StorageProvider, bool) {
-	for _, item := range saved {
-		if provider.ID != "" && item.ID == provider.ID {
-			return item, true
-		}
-		if item.Type == provider.Type && item.Name == provider.Name && item.Endpoint == provider.Endpoint && item.Bucket == provider.Bucket && (provider.Type != model.StorageProviderTypeWebDAV || item.PathPrefix == provider.PathPrefix) {
-			return item, true
-		}
-	}
-	if index >= 0 && index < len(saved) && saved[index].Type == provider.Type {
-		return saved[index], true
-	}
-	return model.StorageProvider{}, false
 }
 
 func validateEnabledStorageProviderTypes(providers []model.StorageProvider) error {
@@ -1229,6 +1109,7 @@ func normalizeStorageProvider(provider model.StorageProvider) model.StorageProvi
 	if provider.Type == model.StorageProviderTypeS3 && provider.Region == "" {
 		provider.Region = "auto"
 	}
+	provider.ID = strings.TrimSpace(provider.ID)
 	if provider.ID == "" {
 		provider.ID = stableStorageProviderID(provider)
 	}
@@ -1318,8 +1199,17 @@ func publicChannelInfos(channels []model.ModelChannel, availableModels, availabl
 		}
 		translated, _ := ParameterTranslationModels(channel.ParameterTranslation)
 		translated = filterEnabledModels(translated, models)
+		translatedFields := map[string][]string{}
+		if rawFields, err := ParameterTranslationFields(channel.ParameterTranslation); err == nil {
+			for _, name := range translated {
+				if len(rawFields[name]) > 0 {
+					translatedFields[name] = rawFields[name]
+				}
+			}
+		}
 		result = append(result, model.PublicModelChannelInfo{
 			ParameterTranslationModels: translated,
+			ParameterTranslationFields: translatedFields,
 			ID:                         channel.ID,
 			Protocol:                   channel.Protocol,
 			Name:                       channel.Name,

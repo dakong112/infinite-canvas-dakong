@@ -3,8 +3,10 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { usePathname, useRouter } from "next/navigation";
 
+import { AnnouncementBanner } from "@/components/layout/announcement-banner";
+import { AppConfigModal } from "@/components/layout/app-config-modal";
+import { AccountActions } from "@/components/layout/account-actions";
 import { AppSidebar } from "@/components/layout/app-sidebar";
-import { AppTopNav } from "@/components/layout/app-top-nav";
 import { fetchUserConfig } from "@/services/api/user-config";
 import { useAccountStore } from "@/stores/use-account-store";
 import { useConfigStore } from "@/stores/use-config-store";
@@ -74,12 +76,16 @@ export default function UserLayout({ children }: { children: ReactNode }) {
     }, [ssoMode, user]);
 
     return (
-        <div className="flex h-dvh overflow-hidden bg-background text-foreground">
-            {hideSidebar ? null : <AppSidebar />}
-            <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-                <AppTopNav />
-                <div className="min-h-0 flex-1 overflow-hidden">{isProtectedPage && (!isReady || !user) ? null : children}</div>
+        <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
+            {!hideSidebar && <AnnouncementBanner />}
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+                {!hideSidebar && <AppSidebar />}
+                <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                    {!hideSidebar && ssoMode && user && <div className="flex shrink-0 justify-end overflow-x-auto border-b border-border px-4 py-3"><AccountActions /></div>}
+                    <div className="min-h-0 flex-1 overflow-hidden">{isProtectedPage && (!isReady || !user) ? null : children}</div>
+                </div>
             </div>
+            <AppConfigModal />
         </div>
     );
 }

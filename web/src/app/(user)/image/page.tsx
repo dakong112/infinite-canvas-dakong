@@ -49,6 +49,11 @@ export default function ImageHubPage() {
     const search = keyword.trim().toLowerCase();
     const tools = imageTools.filter((tool) => matches(search, tool.title, tool.summary));
 
+    useEffect(() => {
+        [...results.flatMap((result) => result.image ? [result.image] : []), ...logs.flatMap((log) => log.images)]
+            .forEach((image) => void ensureImagePreview(`image-result:${image.id}`, image.dataUrl, image.storageKey));
+    }, [logs, results]);
+
     return (
         <div className="thin-scrollbar h-full overflow-y-auto bg-stone-50 text-foreground dark:bg-background">
             <div className="mx-auto max-w-[1600px] space-y-8 px-4 py-5 md:px-6">

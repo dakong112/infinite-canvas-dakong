@@ -25,6 +25,8 @@ type CanvasNodeHoverToolbarProps = {
     onGenerateImage: (node: CanvasNodeData) => void;
     onUpload: (node: CanvasNodeData) => void;
     onExtractAudio: (node: CanvasNodeData) => void;
+    onTrimVideo: (node: CanvasNodeData) => void;
+    onEditVideo: (node: CanvasNodeData) => void;
     onTrimAudio: (node: CanvasNodeData) => void;
     onDownload: (node: CanvasNodeData) => void;
     onSaveAsset: (node: CanvasNodeData) => void;
@@ -65,6 +67,8 @@ export function CanvasNodeHoverToolbar({
     onGenerateImage,
     onUpload,
     onExtractAudio,
+    onTrimVideo,
+    onEditVideo,
     onTrimAudio,
     onDownload,
     onSaveAsset,
@@ -169,6 +173,18 @@ export function CanvasNodeHoverToolbar({
             label: "分离音频",
             icon: <Music2 className="size-4" />,
             onClick: () => onExtractAudio(node),
+        }, {
+            id: "trimVideo",
+            title: "截取视频",
+            label: "截取",
+            icon: <Scissors className="size-4" />,
+            onClick: () => onTrimVideo(node),
+        }, {
+            id: "editVideo",
+            title: "视频编辑",
+            label: "视频编辑",
+            icon: <Video className="size-4" />,
+            onClick: () => onEditVideo(node),
         }] : []),
         ...(hasAudio ? [{
             id: "trimAudio",
@@ -177,7 +193,7 @@ export function CanvasNodeHoverToolbar({
             icon: <Scissors className="size-4" />,
             onClick: () => onTrimAudio(node),
         }] : []),
-        ...(hasImage || hasVideo || hasAudio ? [{ id: "download", title: hasAudio ? "下载音频" : hasVideo ? "下载视频" : "下载图片", label: "下载", icon: <Download className="size-4" />, onClick: () => onDownload(node) }] : []),
+        ...(hasImage || hasVideo || hasAudio || node.type === CanvasNodeType.Group ? [{ id: "download", title: node.type === CanvasNodeType.Group ? "下载组内文件" : hasAudio ? "下载音频" : hasVideo ? "下载视频" : "下载图片", label: "下载", icon: <Download className="size-4" />, onClick: () => onDownload(node) }] : []),
         ...(canOpenDialog ? [{ id: "edit", title: "编辑", label: "编辑", icon: <MessageSquare className="size-4" />, onClick: () => onToggleDialog(node) }] : []),
         ...(isText ? [{ id: "generateImage", title: "用文本生图", label: "生图", icon: <ImageIcon className="size-4" />, onClick: () => onGenerateImage(node) }] : []),
         ...(isConfig ? [{ id: "config", title: "生成配置", label: "生成配置", icon: <Settings2 className="size-4" />, onClick: () => onToggleDialog(node) }] : []),

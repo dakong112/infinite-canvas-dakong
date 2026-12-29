@@ -75,6 +75,8 @@ func parseQuery(r *http.Request) model.Query {
 		Date:     q.Get("date"),
 		Tags:     q["tag"],
 		Category: q.Get("category"),
+		Exclude:  q["exclude"],
+		SkipTags: q.Get("skipTags") == "1" || q.Get("skipTags") == "true",
 		Type:     q.Get("type"),
 		Media:    q.Get("media"),
 		Page:     page,

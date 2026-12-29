@@ -59,7 +59,7 @@ func generationTestDB(t *testing.T) *gorm.DB {
 		connection, _ := db.DB()
 		connection.SetMaxOpenConns(1)
 	}
-	for _, table := range []any{&model.GenerationJob{}, &model.GenerationBatch{}, &model.StorageObject{}, &model.Setting{}} {
+	for _, table := range []any{&model.StorageObjectRef{}, &model.GenerationJob{}, &model.GenerationBatch{}, &model.StorageObject{}, &model.Setting{}} {
 		if err := db.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(table).Error; err != nil {
 			t.Fatal(err)
 		}

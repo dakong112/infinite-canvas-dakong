@@ -32,22 +32,28 @@ export type CameraControlOptions = {
     aperture: number;
 };
 
+export type VideoRange = { start: number; end: number; label: string; offset: number };
+
 export type CanvasNodeMetadata = {
     content?: string;
     groupId?: string;
     composerContent?: string;
     prompt?: string;
+    videoEdit?: { content?: string; storageKey?: string };
+    videoRanges?: VideoRange[];
     excludeUpstreamText?: boolean;
     status?: CanvasNodeStatus;
     errorDetails?: string;
     fontSize?: number;
     generationMode?: CanvasGenerationMode;
     generationType?: CanvasImageGenerationType;
+    retryWithCurrentImageInputs?: boolean;
     model?: string;
     workflowRef?: import("@/lib/workflow-channel").WorkflowRef;
     channelId?: string;
     size?: string;
     quality?: string;
+    imageOutputFormat?: string;
     count?: number;
     seconds?: string;
     vquality?: string;
@@ -71,6 +77,12 @@ export type CanvasNodeMetadata = {
     mimoTtsFormat?: string;
     mimoVoiceDesignPrompt?: string;
     geminiTtsVoice?: string;
+    miniMaxTtsVoice?: string;
+    miniMaxTtsFormat?: string;
+    miniMaxTtsSpeed?: string;
+    ucloudTtsVoice?: string;
+    ucloudTtsLanguage?: string;
+    ucloudTtsSpeed?: string;
     mimoVoiceCloneAudioNodeId?: string;
     referenceAudioNodeId?: string;
     references?: string[];
@@ -96,6 +108,8 @@ export type CanvasNodeMetadata = {
     audioTaskId?: string;
     audioTaskResultId?: string;
     videoTaskId?: string;
+    videoDraft?: boolean;
+    videoDraftTaskId?: string;
     videoTaskVideoId?: string;
     videoTaskTranslation?: import("@/services/api/video").VideoResponse["translationSnapshot"];
     firstFrameNodeId?: string;
@@ -147,6 +161,7 @@ export type CanvasConnection = {
     id: string;
     fromNodeId: string;
     toNodeId: string;
+    referenceOrder?: number;
 };
 
 export type CanvasAssistantReference = {
@@ -247,18 +262,25 @@ export type CanvasAgentToolCall = {
 };
 
 export type CanvasAgentProtocolMessage =
-    | { role: "user" | "system"; content: CanvasAgentContent }
+    | { role: "user" | "system"; content: CanvasAgentContent; contextCompaction?: string }
     | { role: "assistant"; content?: string; reasoningContent?: string; responseItems?: unknown[]; toolCalls?: CanvasAgentToolCall[] }
     | { role: "tool"; content: string; toolCallId: string; name: string };
 
 export type CanvasAssistantMessageStatus = "thinking" | "running" | "waiting" | "success" | "error";
 
+export type CanvasAssistantQuestion = {
+    question: string;
+    options: string[];
+};
+
 export type CanvasAssistantMessage = {
     id: string;
     role: "user" | "assistant";
     text: string;
+    questions?: CanvasAssistantQuestion[];
     status?: CanvasAssistantMessageStatus;
     activity?: string;
+    reasoning?: string;
     references?: CanvasAssistantReference[];
     images?: CanvasAssistantImage[];
     skills?: CanvasAgentSkillSelection[];
@@ -267,6 +289,8 @@ export type CanvasAssistantMessage = {
 
 export type CanvasAgentJsonFallbackMode = "structured-json" | "prompt-json";
 export type CanvasAgentToolMode = "native" | CanvasAgentJsonFallbackMode;
+
+export type CanvasAgentContextUsage = { tokens: number; contextWindow?: number | null; threadId?: string };
 
 export type CanvasAssistantSession = {
     provider?: "api" | "codex";
@@ -281,6 +305,7 @@ export type CanvasAssistantSession = {
     jsonToolFallbackMode?: CanvasAgentJsonFallbackMode;
     activeSkills?: CanvasAgentSkillSelection[];
     contextCheckpoint?: string;
+    contextUsage?: CanvasAgentContextUsage;
     createdAt: string;
     updatedAt: string;
 };

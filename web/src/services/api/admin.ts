@@ -13,7 +13,12 @@ export type AdminPromptCategory = {
     description: string;
     file: string;
     githubUrl: string;
+    sourceUrl?: string;
+    fieldMap?: Record<string, string>;
     remote: boolean;
+    builtIn?: boolean;
+    enabled?: boolean;
+    updatedAt?: string;
 };
 
 export type AdminUser = {
@@ -24,9 +29,6 @@ export type AdminUser = {
     avatarUrl: string;
     role: "user" | "admin";
     credits: number;
-    affCode: string;
-    affCount: number;
-    inviterId: string;
     linuxDoId: string;
     status: "active" | "ban";
     lastLoginAt: string;
@@ -93,6 +95,14 @@ export async function deleteAdminCreditLog(token: string, id: string) {
 
 export async function fetchAdminPromptCategories(token: string) {
     return apiGet<AdminPromptCategory[]>("/api/admin/prompt-categories", undefined, token);
+}
+
+export async function saveAdminPromptCategory(token: string, category: Partial<AdminPromptCategory> & { isNew?: boolean }) {
+    return apiPost<AdminPromptCategory[]>("/api/admin/prompt-categories", category, token);
+}
+
+export async function deleteAdminPromptCategory(token: string, category: string) {
+    return apiDelete<AdminPromptCategory[]>(`/api/admin/prompt-categories/${encodeURIComponent(category)}`, token);
 }
 
 export async function syncAdminPromptCategory(token: string, category: string) {
@@ -226,11 +236,13 @@ export type AdminPublicModelChannelSettings = {
 
 export type AdminModelCost = {
     model: string;
+    resolution?: string;
     credits: number;
 };
 
 export type AdminPublicModelChannelInfo = {
 	parameterTranslationModels?: string[];
+	parameterTranslationFields?: Record<string, string[]>;
     id: string;
     protocol: AdminModelChannel["protocol"];
     name: string;
@@ -274,8 +286,10 @@ export type AdminStorageProvider = {
     name: string;
     type: "s3" | "webdav";
     endpoint: string;
+    allowPrivateNetwork?: boolean;
     region: string;
     bucket: string;
+    bucketInHost: boolean;
     accessKeyId: string;
     secretAccessKey: string;
     publicBaseUrl: string;

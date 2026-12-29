@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"regexp"
 	"errors"
 	"strings"
 
@@ -27,65 +28,74 @@ func ListUserCanvasProjects(owner string) ([]model.CanvasProject, error) {
 // project of the same id when project is newer.
 func SaveUserCanvasProject(
 	owner string,
-	project model.CanvasProject,
+	project model.CanvasProject, media *model.CanvasMedia,
 ) (model.CanvasProject, error) {
-	db, err := DB()
-	if err != nil {
-		return project, err
-	}
-
 	project.UserID = strings.TrimSpace(project.UserID)
 	project.ID = strings.TrimSpace(project.ID)
+	editor := project.UserID
+	err := mediaTx(owner, func(tx *gorm.DB, refs map[string]string) error {
+		if err := saveCanvasRow(tx, owner, &project, refs, media); err != nil { return err }
+		if media != nil && media.Session != "" { refs["undo:"+editor+":"+media.Session] = "" }
+		return nil
+	}, media)
+	return project, err
+}
 
+func saveCanvasRow(db *gorm.DB, owner string, project *model.CanvasProject, refs map[string]string, media *model.CanvasMedia) error {
 	var current model.CanvasProject
-	err = ownedBy(db, owner).First(&current, "id = ?", project.ID).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return project, db.Create(&project).Error
+	err := ownedBy(db.Clauses(storageLock), owner).First(&current, "id = ?", project.ID).Error
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		err = db.Create(project).Error
+	case err != nil:
+		return err
+	case current.DeletedAt != "" || current.UpdatedAt > project.UpdatedAt:
+		*project = current
+		if media != nil || current.DeletedAt != "" { return nil }
+	case current.UpdatedAt != project.UpdatedAt || current.ProjectData != project.ProjectData:
+		// 已锁定画布并校验版本，保留旧内容用于判断文件引用是否变化。
+		err = db.Model(&current).Select("project_data", "updated_at").UpdateColumns(project).Error
 	}
-	if err != nil {
-		return project, err
+	if err != nil { return err }
+	if media == nil || !sameCanvasMedia(current, *project) {
+		refs["canvas:"+owner+":"+project.ID] = project.ProjectData
 	}
-	if current.DeletedAt != "" || current.UpdatedAt > project.UpdatedAt {
-		return current, nil
-	}
+	return nil
+}
 
-	result := db.Model(&model.CanvasProject{}).
-		Where(
-			"user_id = ? AND id = ? AND deleted_at = '' AND updated_at <= ?",
-			current.UserID,
-			current.ID,
-			project.UpdatedAt,
-		).
-		Updates(map[string]any{
-			"project_data": project.ProjectData,
-			"updated_at":   project.UpdatedAt,
-		})
-	if result.Error != nil {
-		return project, result.Error
+// 请求体已通过 JSON 校验，仅跳过节点的数字坐标和更新时间。
+var canvasPosition = regexp.MustCompile(`^[-+0-9.eE]+,"y":[-+0-9.eE]+$`)
+
+func sameCanvasMedia(a, b model.CanvasProject) bool {
+	if a.ProjectData == b.ProjectData { return true }
+	if strings.ContainsAny(a.UpdatedAt+b.UpdatedAt, "\\\"") { return false }
+	ax, x, ok := strings.Cut(a.ProjectData, `"updatedAt":"`+a.UpdatedAt+`"`)
+	ay, y, found := strings.Cut(b.ProjectData, `"updatedAt":"`+b.UpdatedAt+`"`)
+	if !ok || !found || ax != ay { return false }
+	for {
+		px, nx, moreX := strings.Cut(x, "}")
+		py, ny, moreY := strings.Cut(y, "}")
+		if !moreX || !moreY { return x == y }
+		x, y = nx, ny
+		if px == py { continue }
+		ax, vx, ok := strings.Cut(px, `"position":{"x":`)
+		ay, vy, found := strings.Cut(py, `"position":{"x":`)
+		if !ok || !found || ax != ay || !canvasPosition.MatchString(vx) || !canvasPosition.MatchString(vy) { return false }
+		if x == y { return true }
 	}
-	if result.RowsAffected == 0 {
-		if err := db.First(
-			&current,
-			"user_id = ? AND id = ?",
-			current.UserID,
-			current.ID,
-		).Error; err != nil {
-			return project, err
-		}
-		return current, nil
-	}
-	return project, nil
 }
 
 func SaveUserCanvasProjects(
 	owner string,
 	projects []model.CanvasProject,
 ) ([]model.CanvasProject, error) {
-	for _, project := range projects {
-		if _, err := SaveUserCanvasProject(owner, project); err != nil {
-			return nil, err
+	err := mediaTx(owner, func(tx *gorm.DB, refs map[string]string) error {
+		for _, project := range projects {
+			if err := saveCanvasRow(tx, owner, &project, refs, nil); err != nil { return err }
 		}
-	}
+		return nil
+	})
+	if err != nil { return nil, err }
 	return ListUserCanvasProjects(owner)
 }
 
@@ -95,7 +105,7 @@ func SoftDeleteUserCanvasProjects(
 	owner string,
 	userID string,
 	spaceID string,
-	ids []string,
+	ids []string, media model.CanvasMedia,
 	deletedAt string,
 ) error {
 	ids = uniqueTrimmedValues(ids...)
@@ -103,12 +113,12 @@ func SoftDeleteUserCanvasProjects(
 		return nil
 	}
 
-	db, err := DB()
-	if err != nil {
-		return err
-	}
-
-	return db.Transaction(func(tx *gorm.DB) error {
+	media.Held = nil
+	return mediaTx(owner, func(tx *gorm.DB, refs map[string]string) error {
+		var current []model.CanvasProject
+		if err := ownedBy(tx.Clauses(storageLock), owner).Where("id IN ?", ids).Find(&current).Error; err != nil { return err }
+		for _, p := range current { refs["canvas:"+owner+":"+p.ID] = "" }
+		if media.Session != "" { refs["undo:"+userID+":"+media.Session] = "" }
 		if err := ownedBy(tx.Model(&model.CanvasProject{}), owner).Where("id IN ?", ids).Updates(map[string]any{
 			"project_data": "",
 			"updated_at":   deletedAt,
@@ -129,7 +139,7 @@ func SoftDeleteUserCanvasProjects(
 		}
 		// Rows that exist (in any space) keep their state: another space's project is never touched.
 		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&records).Error
-	})
+	}, &media)
 }
 
 func CleanupDeletedCanvasProjects(before string) error {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/base64"
+	"context"
 	"log"
 	"strings"
 
@@ -47,5 +48,12 @@ func main() {
 	service.StartWorksCleanupScheduler()
 	handler.StartVideoTaskPoller()
 	handler.StartGenerationWorker()
+	go service.RunStorageDeletes()
+	service.WakeComfyBridgePoller()
+	go func() {
+		if _, err := service.PrepareCanvasVideoFFmpeg(context.Background()); err != nil {
+			log.Printf("准备视频分析 FFmpeg 失败: %v", err)
+		}
+	}()
 	log.Fatal(router.New().Run(":" + config.Cfg.Port))
 }

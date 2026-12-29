@@ -14,6 +14,7 @@ export function PromptCard({
     actionIcon = <Copy className="size-3.5" />,
     actionType = "text",
     extraAction,
+    coverClassName = "aspect-[4/3] w-full object-cover",
 }: {
     item: Prompt;
     onOpen: () => void;
@@ -22,6 +23,7 @@ export function PromptCard({
     actionIcon?: ReactNode;
     actionType?: "text" | "primary";
     extraAction?: ReactNode;
+    coverClassName?: string;
 }) {
     return (
         <Card
@@ -49,7 +51,7 @@ export function PromptCard({
                             </span>
                         </>
                     ) : (
-                        <img src={item.coverUrl} alt={item.title} className="aspect-[4/3] w-full object-cover" />
+                        <img src={item.coverUrl} alt={item.title} className={coverClassName} />
                     )}
                 </button>
             }

@@ -1,22 +1,24 @@
 "use client";
 
 import { type CSSProperties, type ReactNode } from "react";
-import { Input, Switch } from "antd";
+import { Input, Slider, Switch } from "antd";
 
 import { ImageSettingsTheme } from "@/components/image-settings-panel";
 import { useAutoDLWorkflow } from "@/hooks/use-autodl-workflow";
-import { isAutoDLConfig, normalizeAutoDLDuration } from "@/lib/autodl";
-import { boolConfig, isSeedanceFastOrMiniModel, isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio, normalizeSeedanceResolution, seedanceDurationOptions, seedancePixelLabel, seedanceRatioOptions, seedanceResolutionOptions } from "@/lib/seedance-video";
+import { getAutoDLCapabilities, isAutoDLConfig, normalizeAutoDLDuration } from "@/lib/autodl";
+import { isMiniMaxH3Config } from "@/lib/minimax-video";
+import { boolConfig, isSeedanceFastOrMiniModel, isSeedanceVideoModel, normalizeSeedanceRatio, normalizeSeedanceResolution, seedancePixelLabel, seedanceRatioOptions, seedanceResolutionOptions } from "@/lib/seedance-video";
 import { type CanvasTheme } from "@/lib/canvas-theme";
-import { COGVIDEOX3_DURATIONS, isCogVideoX3Model, modelKey, normalizeCogVideoX3Duration, supportsVideoAudioGeneration } from "@/lib/video-model-capabilities";
-import { grokVideoModeOptions, isAPIMartKlingV26Config, isAPIMartKlingV3Config, isKIEGrokVideoModel, isKIEKlingV3Config, klingV26DurationOptions, klingV26ModeOptions, klingV26RatioLabels, klingV26RatioOptions, klingV3DurationOptions, klingV3ModeOptions, normalizeKlingV26Duration, normalizeKlingV26Ratio, normalizeKlingV3Duration } from "@/services/api/protocols/kling-models";
-import { type AiConfig } from "@/stores/use-config-store";
+import { COGVIDEOX3_DURATIONS, isAgnesVideoV25Model, isCogVideoX3Model, modelKey, SEEDANCE_25_FLASH, supportsVideoAudioGeneration, videoDurationOptionsForModel } from "@/lib/video-model-capabilities";
+import { isAPIMartKlingV26Config, isAPIMartKlingV3Config, klingV26DurationOptions, klingV26ModeOptions, klingV26RatioLabels, klingV26RatioOptions, klingV3DurationOptions, klingV3ModeOptions, normalizeKlingV26Ratio } from "@/services/api/protocols/kling-models";
+import { channelProtocolForConfig, type AiConfig } from "@/stores/use-config-store";
+import { useTranslationModelFields } from "@/stores/use-channel-translation-store";
 
-export { isAPIMartKlingV26Config, isAPIMartKlingV3Config, isAPIMartKlingMotionControlConfig, isKIEKlingV3Config, kieKlingOmniVariant, isKIEKlingMotionControlConfig, isKIEGrokVideoModel } from "@/services/api/protocols/kling-models";
+export { isAPIMartKlingV26Config, isAPIMartKlingV3Config, isAPIMartKlingMotionControlConfig } from "@/services/api/protocols/kling-models";
 
 export const videoResolutionOptions = [
-    { value: "720", label: "720p" },
     { value: "480", label: "480p" },
+    { value: "720", label: "720p" },
     { value: "1080", label: "1080p" },
     { value: "2k", label: "2K" },
     { value: "4k", label: "4K" },
@@ -32,7 +34,7 @@ const sizeOptions = [
     { value: "auto", label: "auto", width: 0, height: 0 },
 ];
 
-const secondOptions = [6, 10, 12, 16, 20];
+const defaultDurationOptions = durationRange(1, 15);
 
 type VideoSettingsPanelProps = {
     config: AiConfig;
@@ -49,22 +51,49 @@ export function VideoSettingsPanel({ config, modelName, onConfigChange, theme, s
     const model = modelName || config.model || config.videoModel;
     const autodl = isAutoDLConfig(config, model);
     const { data: workflow } = useAutoDLWorkflow(config, model);
-    if (isAPIMartKlingV26Config(config, modelName || config.model || config.videoModel) || isAPIMartKlingV3Config(config, modelName || config.model || config.videoModel) || isKIEKlingV3Config(config, modelName || config.model || config.videoModel)) {
+    const translationFields = useTranslationModelFields(config, model, "video");
+    if (isAPIMartKlingV26Config(config, modelName || config.model || config.videoModel) || isAPIMartKlingV3Config(config, modelName || config.model || config.videoModel)) {
         return <KlingV26VideoSettingsPanel config={config} modelName={modelName} onConfigChange={onConfigChange} theme={theme} showTitle={showTitle} className={className} hideNegativePrompt={hideNegativePrompt} visualOnly={visualOnly} />;
     }
-    if (!autodl && (isSeedanceVideoConfig(config) || model.toLowerCase().includes("sd2"))) {
-        return <SeedanceVideoSettingsPanel config={config} modelName={modelName} onConfigChange={onConfigChange} theme={theme} showTitle={showTitle} className={className} visualOnly={visualOnly} />;
+    const generationMode = (
+        <SettingGroup title="生成模式" color={theme.node.muted}>
+            <div className="grid grid-cols-2 gap-2.5">
+                <OptionPill selected={config.videoMode !== "draft"} theme={theme} onClick={() => onConfigChange("videoMode", "normal")}>
+                    默认
+                </OptionPill>
+                <OptionPill selected={config.videoMode === "draft"} theme={theme} onClick={() => { onConfigChange("videoMode", "draft"); onConfigChange("vquality", "480p"); }}>
+                    样片
+                </OptionPill>
+            </div>
+        </SettingGroup>
+    );
+    if (!autodl && isSeedanceVideoModel(model)) {
+        return <SeedanceVideoSettingsPanel generationMode={generationMode} config={config} modelName={modelName} onConfigChange={onConfigChange} theme={theme} showTitle={showTitle} className={className} visualOnly={visualOnly} />;
     }
 
-    const grokMode = config.videoMode === "fun" || config.videoMode === "spicy" ? config.videoMode : "normal";
     const cogVideoX3 = isCogVideoX3Model(model);
-    const seconds = autodl ? config.videoSeconds ?? "" : cogVideoX3 ? normalizeCogVideoX3Duration(config.videoSeconds) : config.videoSeconds || "6";
+    const seconds = autodl ? config.videoSeconds ?? "" : config.videoSeconds || "6";
+    const durationRule = getAutoDLCapabilities(workflow)?.duration;
+    const durationOptions = autodl && durationRule
+        ? durationRange(Math.ceil(durationRule.min ?? 1), Math.floor(durationRule.max ?? 15))
+        : channelProtocolForConfig({ ...config, model, videoModel: model }) === "ucloud"
+            ? durationRange(4, 30)
+            : isMiniMaxH3Config(config, model)
+                ? durationRange(4, 15)
+                : isAgnesVideoV25Model(model)
+                ? durationRange(4, 12)
+                : cogVideoX3
+                    ? COGVIDEOX3_DURATIONS.map(Number)
+                    : videoDurationOptionsForModel(model) || defaultDurationOptions;
     const size = normalizeVideoSizeValue(config.size);
+    const zoe = !autodl && modelKey(model) === "apimart-zoe";
+    const zoeDraft = zoe && config.videoMode === "draft";
     const dimensions = readSizeDimensions(size);
-    const resolution = normalizeVideoResolutionValue(config.vquality);
-    const audioGenerationEnabled = supportsVideoAudioGeneration(model);
+    const resolution = zoeDraft ? "480" : normalizeVideoResolutionValue(config.vquality);
+    const audioGenerationEnabled = supportsVideoAudioGeneration(model) || translationFields.includes("generateAudio");
     const generateAudio = boolConfig(config.videoGenerateAudio, false);
     const updateResolution = (value: string) => {
+        if (zoeDraft) return;
         const nextResolution = normalizeVideoResolutionValue(value);
         onConfigChange("vquality", nextResolution);
         onConfigChange("size", videoSizeForResolution(nextResolution, config.size));
@@ -89,25 +118,15 @@ export function VideoSettingsPanel({ config, modelName, onConfigChange, theme, s
         <ImageSettingsTheme theme={theme}>
             <div className={className} style={{ color: theme.node.text }} onMouseDown={(event) => event.stopPropagation()}>
                 {showTitle ? <div className="text-lg font-semibold">视频设置</div> : null}
-                {!visualOnly && isKIEGrokVideoModel(config, model) ? (
-                    <SettingGroup title="模式选择" color={theme.node.muted}>
-                        <div className="grid grid-cols-3 gap-2.5">
-                            {grokVideoModeOptions.map((item) => (
-                                <OptionPill key={item.value} selected={grokMode === item.value} theme={theme} onClick={() => onConfigChange("videoMode", item.value)}>
-                                    {item.title}
-                                </OptionPill>
-                            ))}
-                        </div>
-                    </SettingGroup>
-                ) : null}
+                {zoe ? generationMode : null}
                 <SettingGroup title="清晰度" color={theme.node.muted}>
                     <div className="grid grid-cols-3 gap-2.5">
-                        {resolutionButtonOptions.map((item) => (
-                            <OptionPill key={item.value} selected={resolution === item.value} theme={theme} onClick={() => updateResolution(item.value)}>
+                        {(zoeDraft ? videoResolutionOptions.slice(0, 3) : resolutionButtonOptions).map((item) => (
+                            <OptionPill key={item.value} selected={resolution === item.value} disabled={zoeDraft && item.value !== "480"} theme={theme} onClick={() => updateResolution(item.value)}>
                                 {item.label}
                             </OptionPill>
                         ))}
-                        <ResolutionInput value={resolution} theme={theme} onChange={updateResolution} />
+                        {!zoeDraft && <ResolutionInput value={resolution} theme={theme} onChange={updateResolution} />}
                     </div>
                 </SettingGroup>
                 <SettingGroup title="尺寸" color={theme.node.muted}>
@@ -156,14 +175,7 @@ export function VideoSettingsPanel({ config, modelName, onConfigChange, theme, s
                 {!visualOnly ? (
                     <>
                         <SettingGroup title="秒数" color={theme.node.muted}>
-                            <div className="grid grid-cols-3 gap-2.5">
-                                {(cogVideoX3 ? COGVIDEOX3_DURATIONS : secondOptions).map((value) => (
-                                    <OptionPill key={value} selected={seconds === String(value)} theme={theme} onClick={() => onConfigChange("videoSeconds", String(value))}>
-                                        {value}s
-                                    </OptionPill>
-                                ))}
-                                {cogVideoX3 ? null : <NumberInput value={seconds} min={1} max={30} theme={theme} onChange={(value) => onConfigChange("videoSeconds", value)} onBlur={autodl ? (value) => onConfigChange("videoSeconds", normalizeAutoDLDuration(value, workflow)) : undefined} />}
-                            </div>
+                            <VideoDurationField value={seconds} options={durationOptions} theme={theme} onChange={(value) => onConfigChange("videoSeconds", value)} onBlur={autodl ? (value) => onConfigChange("videoSeconds", normalizeAutoDLDuration(value, workflow)) : undefined} />
                         </SettingGroup>
                         {audioGenerationEnabled ? <AudioGenerationSetting checked={generateAudio} theme={theme} onChange={(checked) => onConfigChange("videoGenerateAudio", String(checked))} /> : null}
                     </>
@@ -174,10 +186,9 @@ export function VideoSettingsPanel({ config, modelName, onConfigChange, theme, s
 }
 
 function KlingV26VideoSettingsPanel({ config, modelName, onConfigChange, theme, showTitle, className, hideNegativePrompt, visualOnly }: VideoSettingsPanelProps) {
-    const isV3 = isAPIMartKlingV3Config(config, modelName || config.model || config.videoModel) || isKIEKlingV3Config(config, modelName || config.model || config.videoModel);
+    const isV3 = isAPIMartKlingV3Config(config, modelName || config.model || config.videoModel);
     const mode = isV3 && config.videoMode === "4k" ? "4k" : config.videoMode === "pro" ? "pro" : "std";
     const ratio = normalizeKlingV26Ratio(config.size);
-    const duration = isV3 ? normalizeKlingV3Duration(config.videoSeconds) : normalizeKlingV26Duration(config.videoSeconds);
     const generateAudio = boolConfig(config.videoGenerateAudio, false);
 
     return (
@@ -235,14 +246,7 @@ function KlingV26VideoSettingsPanel({ config, modelName, onConfigChange, theme, 
                 {!visualOnly ? (
                     <>
                         <SettingGroup title="时长" color={theme.node.muted}>
-                            <div className={`grid gap-2.5 ${isV3 ? "grid-cols-3" : "grid-cols-2"}`}>
-                                {(isV3 ? klingV3DurationOptions : klingV26DurationOptions).map((value) => (
-                                    <OptionPill key={value} selected={duration === value} theme={theme} onClick={() => onConfigChange("videoSeconds", String(value))}>
-                                        {value}s
-                                    </OptionPill>
-                                ))}
-                                {isV3 ? <NumberInput value={config.videoSeconds} min={3} max={15} theme={theme} onChange={(value) => onConfigChange("videoSeconds", value)} /> : null}
-                            </div>
+                            <VideoDurationField value={config.videoSeconds} options={isV3 ? durationRange(klingV3DurationOptions[0], klingV3DurationOptions[1]) : klingV26DurationOptions} theme={theme} onChange={(value) => onConfigChange("videoSeconds", value)} />
                         </SettingGroup>
                         <AudioGenerationSetting checked={generateAudio} hint={isV3 ? undefined : "仅专业模式，仅一张参考图可用"} theme={theme} onChange={(checked) => onConfigChange("videoGenerateAudio", String(checked))} />
                     </>
@@ -252,14 +256,17 @@ function KlingV26VideoSettingsPanel({ config, modelName, onConfigChange, theme, 
     );
 }
 
-function SeedanceVideoSettingsPanel({ config, modelName, onConfigChange, theme, showTitle, className, visualOnly }: VideoSettingsPanelProps) {
+function SeedanceVideoSettingsPanel({ config, modelName, onConfigChange, theme, showTitle, className, visualOnly, generationMode }: VideoSettingsPanelProps & { generationMode: ReactNode }) {
     const model = modelName || config.model || config.videoModel;
     const modelId = modelKey(model);
+    const seedance25 = modelId.includes("seedance-2-5") || modelId.includes("seedance2-5") || modelId.includes("sd2-5");
+    const supportsDraft = seedance25 && !SEEDANCE_25_FLASH.test(modelId);
     const seedance20 = (modelId.includes("seedance-2-0") || modelId.includes("seedance2-0") || modelId === "bytedance-seedance-2") && !isSeedanceFastOrMiniModel(model);
-    const resolution = seedance20 ? normalizeVideoResolutionValue(config.vquality) : normalizeSeedanceResolution(config.vquality, model);
+    const draft = supportsDraft && config.videoMode === "draft";
+    const editableResolution = (seedance20 || seedance25) && !draft;
+    const resolution = editableResolution ? normalizeVideoResolutionValue(config.vquality) : normalizeSeedanceResolution(config.vquality, model);
     const ratio = normalizeSeedanceRatio(config.size);
-    const maxSeconds = (modelId.includes("seedance-2-5") || modelId.includes("seedance2-5") || modelId.includes("sd2-5")) ? 30 : 15;
-    const duration = normalizeSeedanceDuration(config.videoSeconds, maxSeconds);
+    const maxSeconds = seedance25 ? 30 : 15;
     const watermark = boolConfig(config.videoWatermark, false);
     const audioGenerationEnabled = supportsVideoAudioGeneration(model);
     const generateAudio = boolConfig(config.videoGenerateAudio, false);
@@ -268,17 +275,18 @@ function SeedanceVideoSettingsPanel({ config, modelName, onConfigChange, theme, 
         <ImageSettingsTheme theme={theme}>
             <div className={className} style={{ color: theme.node.text }} onMouseDown={(event) => event.stopPropagation()}>
                 {showTitle ? <div className="text-lg font-semibold">视频设置</div> : null}
+                {supportsDraft ? generationMode : null}
                 <SettingGroup title="分辨率" color={theme.node.muted}>
                     <div className="grid grid-cols-3 gap-2.5">
-                        {(seedance20 ? resolutionButtonOptions : seedanceResolutionOptions).map((item) => {
-                            const disabled = item.value === "1080p" && isSeedanceFastOrMiniModel(model);
+                        {(editableResolution ? resolutionButtonOptions : seedanceResolutionOptions).map((item) => {
+                            const disabled = (draft && item.value !== "480p") || (item.value === "1080p" && isSeedanceFastOrMiniModel(model));
                             return (
                                 <OptionPill key={item.value} selected={resolution === item.value} disabled={disabled} theme={theme} onClick={() => onConfigChange("vquality", item.value)}>
                                     {item.label}
                                 </OptionPill>
                             );
                         })}
-                        {seedance20 ? <ResolutionInput value={resolution} theme={theme} onChange={(value) => onConfigChange("vquality", value)} /> : null}
+                        {editableResolution ? <ResolutionInput value={resolution} theme={theme} onChange={(value) => onConfigChange("vquality", value)} /> : null}
                     </div>
                     {isSeedanceFastOrMiniModel(model) ? <div className="text-[11px] leading-4 opacity-55">fast / mini 模型不支持 1080p，会自动使用 720p。</div> : null}
                 </SettingGroup>
@@ -303,14 +311,7 @@ function SeedanceVideoSettingsPanel({ config, modelName, onConfigChange, theme, 
                 {!visualOnly ? (
                     <>
                         <SettingGroup title="时长" color={theme.node.muted}>
-                            <div className="grid grid-cols-4 gap-2.5">
-                                {seedanceDurationOptions.filter((value) => value <= maxSeconds).map((value) => (
-                                    <OptionPill key={value} selected={duration === value} theme={theme} onClick={() => onConfigChange("videoSeconds", String(value))}>
-                                        {value === -1 ? "智能" : `${value}s`}
-                                    </OptionPill>
-                                ))}
-                            </div>
-                            <NumberInput value={config.videoSeconds} min={-1} max={maxSeconds} theme={theme} onChange={(value) => onConfigChange("videoSeconds", value)} />
+                            <VideoDurationField value={config.videoSeconds} options={[-1, ...durationRange(4, maxSeconds)]} theme={theme} onChange={(value) => onConfigChange("videoSeconds", value)} />
                         </SettingGroup>
                         {audioGenerationEnabled ? <AudioGenerationSetting checked={generateAudio} theme={theme} onChange={(checked) => onConfigChange("videoGenerateAudio", String(checked))} /> : null}
                         <SettingGroup title="输出" color={theme.node.muted}>
@@ -394,6 +395,36 @@ function SettingGroup({ title, color, children }: { title: string; color: string
     );
 }
 
+function VideoDurationField({ value, options, theme, onChange, onBlur }: { value: string; options: readonly number[]; theme: CanvasTheme; onChange: (value: string) => void; onBlur?: (value: string) => void }) {
+    const seconds = Number(value.trim() || options[0]);
+    const selectedIndex = options.reduce((best, option, index) => Math.abs(option - seconds) < Math.abs(options[best] - seconds) ? index : best, 0);
+    return (
+        <div className="grid grid-cols-[minmax(0,1fr)_64px] items-center gap-3">
+            <Slider
+                min={0}
+                max={options.length - 1}
+                step={1}
+                value={selectedIndex}
+                tooltip={{
+                    color: theme.node.text,
+                    open: options[selectedIndex] === -1 ? undefined : false,
+                    zIndex: 1300,
+                    formatter: () => "智能",
+                }}
+                onChange={(index) => onChange(String(options[index]))}
+                onFocus={(event) => {
+                    if (!event.target.matches(":focus-visible")) event.target.blur();
+                }}
+            />
+            <NumberInput value={value} theme={theme} onChange={onChange} onBlur={onBlur} />
+        </div>
+    );
+}
+
+function durationRange(min: number, max: number) {
+    return Array.from({ length: Math.max(1, max - min + 1) }, (_, index) => min + index);
+}
+
 function ResolutionInput({ value, theme, onChange }: { value: string; theme: CanvasTheme; onChange: (value: string) => void }) {
     return (
         <label className="flex h-9 overflow-hidden rounded-full border text-sm" style={{ borderColor: theme.node.stroke, color: theme.node.text }}>
@@ -418,8 +449,8 @@ function DimensionInput({ prefix, value, disabled, theme, onChange }: { prefix: 
     );
 }
 
-function NumberInput({ value, min, max, theme, onChange, onBlur }: { value: string; min: number; max: number; theme: CanvasTheme; onChange: (value: string) => void; onBlur?: (value: string) => void }) {
-    return <input type="number" min={min} max={max} className="h-9 rounded-full border bg-transparent px-3 text-center text-sm outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none" style={{ borderColor: theme.node.stroke, color: theme.node.text, WebkitTextFillColor: theme.node.text }} value={value} onChange={(event) => onChange(event.target.value)} onBlur={(event) => onBlur?.(event.target.value)} onMouseDown={(event) => event.stopPropagation()} />;
+function NumberInput({ value, theme, onChange, onBlur }: { value: string; theme: CanvasTheme; onChange: (value: string) => void; onBlur?: (value: string) => void }) {
+    return <input type="number" className="h-9 w-full rounded-full border bg-transparent px-2 text-center text-sm outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none" style={{ borderColor: theme.node.stroke, color: theme.node.text, WebkitTextFillColor: theme.node.text }} value={value} onChange={(event) => onChange(event.target.value)} onBlur={(event) => onBlur?.(event.target.value)} onMouseDown={(event) => event.stopPropagation()} />;
 }
 
 function SizePreview({ width, height, color }: { width: number; height: number; color: string }) {

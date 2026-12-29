@@ -47,6 +47,7 @@ func New() *gin.Engine {
 	anonymousFiles := api.Group("/anonymous/files", middleware.AnonymousStorage)
 	anonymousFiles.POST("/session", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	anonymousFiles.POST("", gin.WrapF(handler.UploadFile))
+	anonymousFiles.POST("/temporary", gin.WrapF(handler.UploadTemporaryFile))
 	anonymousFiles.DELETE("/:id", func(c *gin.Context) {
 		handler.DeleteFile(c.Writer, c.Request, c.Param("id"))
 	})
@@ -124,6 +125,14 @@ func New() *gin.Engine {
 	v1.POST("/academy/courses/:slug/enroll", func(c *gin.Context) { handler.EnrollAcademyCourse(c.Writer, c.Request, c.Param("slug")) })
 	v1.GET("/academy/enrollments", gin.WrapF(handler.AcademyEnrollments))
 	v1.POST("/templates/:slug/generate", func(c *gin.Context) { handler.GenerateWithImageTemplate(c.Writer, c.Request, c.Param("slug")) })
+	videoAnalysis := v1.Group("/canvas/video-analysis")
+	videoAnalysis.POST("", gin.WrapF(handler.StartCanvasVideoAnalysis))
+	videoAnalysis.POST("/:id/frames", func(c *gin.Context) {
+		handler.CanvasVideoAnalysisFrames(c.Writer, c.Request, c.Param("id"))
+	})
+	videoAnalysis.DELETE("/:id", func(c *gin.Context) {
+		handler.CloseCanvasVideoAnalysis(c.Writer, c.Request, c.Param("id"))
+	})
 	v1.POST("/ai-logs", gin.WrapF(handler.ClientAICallLog))
 	v1.POST("/videos", gin.WrapF(handler.AIVideos))
 	v1.GET("/video-tasks", gin.WrapF(handler.UserVideoTasks))
@@ -149,6 +158,7 @@ func New() *gin.Engine {
 	})
 	v1.POST("/storage/measure", gin.WrapF(handler.MeasureUserStorageProvider))
 	v1.POST("/files", gin.WrapF(handler.UploadFile))
+	v1.POST("/files/inputs", gin.WrapF(handler.SaveStudioInputs))
 	v1.POST("/files/direct", gin.WrapF(handler.RegisterDirectFile))
 	v1.DELETE("/files/:id", func(c *gin.Context) {
 		handler.DeleteFile(c.Writer, c.Request, c.Param("id"))
@@ -168,6 +178,7 @@ func New() *gin.Engine {
 	v1.POST("/user-config/storage", gin.WrapF(handler.SaveUserStorageProvider))
 	v1.GET("/canvas/projects", gin.WrapF(handler.UserCanvasProjects))
 	v1.POST("/canvas/projects", gin.WrapF(handler.SaveUserCanvasProject))
+	v1.POST("/canvas/history", gin.WrapF(handler.CanvasHistory))
 	v1.POST("/canvas/projects/sync", gin.WrapF(handler.SyncUserCanvasProjects))
 	v1.POST("/canvas/projects/delete", gin.WrapF(handler.DeleteUserCanvasProjects))
 	v1.GET("/user-data/image-history", gin.WrapF(handler.UserImageHistory))
@@ -188,6 +199,7 @@ func New() *gin.Engine {
 	v1.POST("/user-data/assets", gin.WrapF(handler.SaveUserAssetData))
 	api.GET("/proxy-image", gin.WrapF(handler.ProxyImage))
 	api.GET("/prompts", middleware.OptionalAuth, gin.WrapF(handler.Prompts))
+	api.GET("/prompt-categories", gin.WrapF(handler.PromptCategories))
 	api.GET("/agent-skills", gin.WrapF(handler.AgentSkills))
 	api.GET("/agent-skills/:id/file", func(c *gin.Context) {
 		handler.AgentSkillFile(c.Writer, c.Request, c.Param("id"))
@@ -236,6 +248,8 @@ func New() *gin.Engine {
 	settingWrite.POST("/storage/measure", gin.WrapF(handler.AdminMeasureStorageProvider))
 	settingWrite.POST("/bgm-tracks", gin.WrapF(handler.AdminAddBgmTrack))
 	settingWrite.DELETE("/bgm-tracks/:fileId", func(c *gin.Context) { handler.AdminDeleteBgmTrack(c.Writer, c.Request, c.Param("fileId")) })
+	promptWrite.POST("/prompt-categories", gin.WrapF(handler.AdminSavePromptCategory))
+	promptWrite.DELETE("/prompt-categories/:category", func(c *gin.Context) { handler.AdminDeletePromptCategory(c.Writer, c.Request, c.Param("category")) })
 	promptWrite.GET("/prompt-categories", gin.WrapF(handler.AdminPromptCategories))
 	promptWrite.POST("/prompt-categories/sync", gin.WrapF(handler.AdminSyncPromptCategories))
 	promptWrite.POST("/prompt-categories/sync-all", gin.WrapF(handler.AdminSyncAllPromptCategories))

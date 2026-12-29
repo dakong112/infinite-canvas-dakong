@@ -23,7 +23,6 @@ description: 当前项目后续值得处理的事项
 - [ ] P3：模板提示词锁定（示例生成与批量生成已完成，见待测试）
 - [ ] 未登录（匿名存储）用户签名地址过期后无法重新签名
 - [ ] 多实例部署时全局并发改为跨进程计数（当前为进程内）
-- [ ] MySQL 无法建 `users` 表（上游初始提交起 `username`/`aff_code`、`storage_objects.object_key` 唯一索引映射为 longtext，MySQL 报 1170）；生产用 PostgreSQL，需要 MySQL 时给这三列加 `size:191`
 - [x] P5 infinite 权限码与后台守卫、空间切换与团队计费、团队共享项目 / 素材 / 作品（见待测试）
 - [ ] 团队空间：电商提示词模板随系统设置保存，需 `canvas.setting.write`
 - [x] P6 学院（课程、报名扣费、后台管理）与侧栏「更多应用」（见待测试）

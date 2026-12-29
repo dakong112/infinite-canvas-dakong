@@ -8,13 +8,13 @@ test("built-in protocol options retain both settings panels' labels and order", 
         { label: "Gemini", value: "gemini" },
         { label: "Grok2API", value: "grok2api" },
         { label: "MiniMax & METASO", value: "minimax" },
+        { label: "UCloud", value: "ucloud" },
         { label: "APIMart", value: "apimart" },
         { label: "TokenDance", value: "tokendance" },
         { label: "RunningHub", value: "runninghub" },
         { label: "ComfyUI", value: "comfyui" },
         { label: "AutoDL", value: "autodl" },
         { label: "火山方舟", value: "ark" },
-        { label: "KIE", value: "kie" },
         { label: "MiMo", value: "mimo" },
     ]);
 });
@@ -25,29 +25,29 @@ test("built-in protocols retain all existing default URLs and API Key links", ()
         gemini: "https://generativelanguage.googleapis.com",
         grok2api: "",
         minimax: "https://metaso.cn/api/minimax",
-        apimart: "https://api.apimart.ai/v1",
+        ucloud: "https://cp.compshare.cn",
+        apimart: "https://api.apimart.ai",
         runninghub: "https://www.runninghub.cn",
         comfyui: "",
         autodl: "https://autodl.art",
         ark: "https://ark.cn-beijing.volces.com/api/v3",
-        kie: "https://api.kie.ai/api/v1",
         mimo: "https://api.xiaomimimo.com",
-        tokendance: "https://tokendance.space/gateway/v1",
+        tokendance: "https://tokendance.space/gateway",
     });
     assert.deepEqual(modelChannelApiKeyUrls, {
         minimax: "https://metaso.cn/minimax-h3/?s=tt",
+        ucloud: "https://www.compshare.cn/video-studio?ytag=GPU_YY_YX_git-tigerowo/infinite-canvas",
         apimart: "https://apimart.ai/register",
         mimo: "https://platform.xiaomimimo.com/",
     });
 });
 
 test("public parameter translation eligibility keeps exact protocol matching", () => {
-    assert.equal(directAIProviderForProtocol("kie"), "kie");
     assert.equal(directAIProviderForProtocol("apimart"), "apimart");
     assert.equal(directAIProviderForProtocol("autodl"), "autodl");
     assert.equal(directAIProviderForProtocol("ark"), "ark");
     assert.equal(directAIProviderForProtocol("tokendance"), "tokendance");
-    for (const protocol of ["openai", "gemini", "grok2api", "minimax", "mimo", "KIE", " kie ", "APIMart", "ARK", " ark ", "", "unknown"]) {
+    for (const protocol of ["openai", "gemini", "grok2api", "minimax", "mimo", "APIMart", "ARK", " ark ", "", "unknown"]) {
         assert.equal(directAIProviderForProtocol(protocol), null, protocol);
     }
 });

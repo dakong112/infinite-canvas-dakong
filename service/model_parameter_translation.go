@@ -27,15 +27,23 @@ import (
 )
 
 var parameterTranslationVariables = []string{
-	"model", "prompt", "size", "aspectRatio", "quality", "count", "images",
+	"model", "prompt", "size", "aspectRatio", "quality", "imageOutputFormat", "count", "images",
 	"resolution", "seconds", "mode", "negativePrompt", "generateAudio", "watermark",
+	"draftTaskId",
 	"videos", "audios", "firstFrame", "lastFrame", "voice", "audioFormat", "speed", "instructions",
 }
 var parameterTranslationMethods = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+var parameterTranslationUIFields = []string{"firstFrame", "lastFrame", "generateAudio", "audios"}
+
+type compiledParameterTranslation struct {
+	programs map[string]*goja.Program
+	fields   map[string][]string
+}
+
 var parameterTranslationCache = struct {
 	sync.Mutex
-	items map[string]map[string]*goja.Program
-}{items: map[string]map[string]*goja.Program{}}
+	items map[string]compiledParameterTranslation
+}{items: map[string]compiledParameterTranslation{}}
 
 // 解析配置仅用于校验和匹配，不执行用户表达式。空模型块保持系统默认调用。
 func ParameterTranslationModels(source string) ([]string, error) {
@@ -51,9 +59,25 @@ func ParameterTranslationModels(source string) ([]string, error) {
 	return models, nil
 }
 
+func ParameterTranslationFields(source string) (map[string][]string, error) {
+	compiled, err := compileParameterTranslation(source)
+	if err != nil {
+		return nil, err
+	}
+	return compiled.fields, nil
+}
+
 func parameterTranslationPrograms(source string) (map[string]*goja.Program, error) {
+	compiled, err := compileParameterTranslation(source)
+	if err != nil {
+		return nil, err
+	}
+	return compiled.programs, nil
+}
+
+func compileParameterTranslation(source string) (compiledParameterTranslation, error) {
 	if strings.TrimSpace(source) == "" {
-		return nil, nil
+		return compiledParameterTranslation{}, nil
 	}
 	parameterTranslationCache.Lock()
 	defer parameterTranslationCache.Unlock()
@@ -63,22 +87,22 @@ func parameterTranslationPrograms(source string) (map[string]*goja.Program, erro
 	text := "(" + source + "\n)"
 	parsed, err := parser.ParseFile(nil, "自定传参转译", text, 0)
 	if err != nil {
-		return nil, fmt.Errorf("自定传参转译语法错误：%w", err)
+		return compiledParameterTranslation{}, fmt.Errorf("自定传参转译语法错误：%w", err)
 	}
 	if len(parsed.Body) != 1 {
-		return nil, errors.New("渠道配置必须是一份对象")
+		return compiledParameterTranslation{}, errors.New("渠道配置必须是一份对象")
 	}
 	statement, ok := parsed.Body[0].(*ast.ExpressionStatement)
 	if !ok {
-		return nil, errors.New("渠道配置必须是一份对象")
+		return compiledParameterTranslation{}, errors.New("渠道配置必须是一份对象")
 	}
 	root, ok := statement.Expression.(*ast.ObjectLiteral)
 	if !ok {
-		return nil, errors.New("渠道配置必须是一份对象")
+		return compiledParameterTranslation{}, errors.New("渠道配置必须是一份对象")
 	}
 	fields, err := parameterTranslationProperties(root)
 	if err != nil {
-		return nil, err
+		return compiledParameterTranslation{}, err
 	}
 	validatePoll := func(expression ast.Expression) error {
 		if expression == nil {
@@ -95,20 +119,20 @@ func parameterTranslationPrograms(source string) (map[string]*goja.Program, erro
 		return err
 	}
 	if err := validatePoll(fields["poll"]); err != nil {
-		return nil, err
+		return compiledParameterTranslation{}, err
 	}
 	for name := range fields {
 		if name != "models" && name != "headers" && name != "poll" {
-			return nil, fmt.Errorf("不支持的渠道配置字段：%s", name)
+			return compiledParameterTranslation{}, fmt.Errorf("不支持的渠道配置字段：%s", name)
 		}
 	}
 	models, ok := fields["models"].(*ast.ObjectLiteral)
 	if !ok {
-		return nil, errors.New("请在 models 中逐个填写模型配置")
+		return compiledParameterTranslation{}, errors.New("请在 models 中逐个填写模型配置")
 	}
 	rules, err := parameterTranslationProperties(models)
 	if err != nil {
-		return nil, err
+		return compiledParameterTranslation{}, err
 	}
 	fragment := func(expression ast.Expression, fallback string) string {
 		if expression == nil {
@@ -117,40 +141,53 @@ func parameterTranslationPrograms(source string) (map[string]*goja.Program, erro
 		return text[int(expression.Idx0())-1 : int(expression.Idx1())-1]
 	}
 	programs := map[string]*goja.Program{}
+	modelFields := map[string][]string{}
 	for name, expression := range rules {
 		rule, ok := expression.(*ast.ObjectLiteral)
 		if !ok || strings.TrimSpace(name) == "" {
-			return nil, errors.New("每个模型必须有明确名称和配置对象")
+			return compiledParameterTranslation{}, errors.New("每个模型必须有明确名称和配置对象")
 		}
 		if len(rule.Value) == 0 {
 			continue
 		}
 		items, err := parameterTranslationProperties(rule)
 		if err != nil {
-			return nil, err
+			return compiledParameterTranslation{}, err
 		}
 		if err := validatePoll(items["poll"]); err != nil {
-			return nil, err
+			return compiledParameterTranslation{}, err
 		}
 		requests := 0
+		var requestNode ast.Expression
 		for _, method := range parameterTranslationMethods {
 			if request, present := items[method]; present {
 				requests++
+				requestNode = request
 				if _, ok := request.(*ast.ObjectLiteral); !ok {
-					return nil, fmt.Errorf("模型 %s 的请求必须是配置对象", name)
+					return compiledParameterTranslation{}, fmt.Errorf("模型 %s 的请求必须是配置对象", name)
 				}
 			}
 		}
 		if requests != 1 {
-			return nil, fmt.Errorf("模型 %s 必须填写且仅填写一种请求方法", name)
+			return compiledParameterTranslation{}, fmt.Errorf("模型 %s 必须填写且仅填写一种请求方法", name)
 		}
 		// 只求值当前模型，其他媒体模型的表达式不会因本次缺少其参数而执行。
 		code := fmt.Sprintf("({headers:(%s),poll:(%s),rule:(%s)})", fragment(fields["headers"], "{}"), fragment(fields["poll"], "false"), fragment(expression, "{}"))
 		program, err := goja.Compile("自定传参转译", code, true)
 		if err != nil {
-			return nil, err
+			return compiledParameterTranslation{}, err
 		}
 		programs[name] = program
+		found := map[string]bool{}
+		collectParameterTranslationFields(requestNode, found)
+		if len(found) > 0 {
+			used := make([]string, 0, len(found))
+			for field := range found {
+				used = append(used, field)
+			}
+			sort.Strings(used)
+			modelFields[name] = used
+		}
 	}
 	if len(parameterTranslationCache.items) >= 32 {
 		for key := range parameterTranslationCache.items {
@@ -158,8 +195,61 @@ func parameterTranslationPrograms(source string) (map[string]*goja.Program, erro
 			break
 		}
 	}
-	parameterTranslationCache.items[source] = programs
-	return programs, nil
+	compiled := compiledParameterTranslation{programs: programs, fields: modelFields}
+	parameterTranslationCache.items[source] = compiled
+	return compiled, nil
+}
+
+func collectParameterTranslationFields(node any, found map[string]bool) {
+	if node == nil {
+		return
+	}
+	switch typed := node.(type) {
+	case *ast.Identifier:
+		if typed != nil && slices.Contains(parameterTranslationUIFields, typed.Name.String()) {
+			found[typed.Name.String()] = true
+		}
+		return
+	case ast.Identifier:
+		if slices.Contains(parameterTranslationUIFields, typed.Name.String()) {
+			found[typed.Name.String()] = true
+		}
+		return
+	case *ast.PropertyKeyed:
+		if typed == nil {
+			return
+		}
+		if typed.Computed {
+			collectParameterTranslationFields(typed.Key, found)
+		}
+		collectParameterTranslationFields(typed.Value, found)
+		return
+	case *ast.DotExpression:
+		if typed == nil {
+			return
+		}
+		collectParameterTranslationFields(typed.Left, found)
+		return
+	}
+	value := reflect.ValueOf(node)
+	if value.Kind() == reflect.Pointer {
+		if value.IsNil() {
+			return
+		}
+		value = value.Elem()
+	}
+	switch value.Kind() {
+	case reflect.Struct:
+		for index := 0; index < value.NumField(); index++ {
+			if field := value.Field(index); field.CanInterface() {
+				collectParameterTranslationFields(field.Interface(), found)
+			}
+		}
+	case reflect.Slice:
+		for index := 0; index < value.Len(); index++ {
+			collectParameterTranslationFields(value.Index(index).Interface(), found)
+		}
+	}
 }
 
 func parameterTranslationProperties(object *ast.ObjectLiteral) (map[string]ast.Expression, error) {
@@ -331,22 +421,72 @@ type parameterTranslationSnapshot struct {
 }
 
 func (translation *ParameterTranslation) Snapshot(input ParameterTranslationInput, result ParameterTranslationResult) string {
-	encoded, _ := json.Marshal(parameterTranslationSnapshot{Source: translation.channel.ParameterTranslation, BaseURL: translation.channel.BaseURL, Protocol: translation.channel.Protocol, Timeout: translation.channel.Timeout, Variables: input.Variables, TaskIDs: result.TaskIDs, Completed: map[string]ParameterTranslationResult{}})
+	snapshot := parameterTranslationSnapshot{Source: translation.channel.ParameterTranslation, BaseURL: translation.channel.BaseURL, Protocol: translation.channel.Protocol, Timeout: translation.channel.Timeout, Variables: input.Variables, TaskIDs: result.TaskIDs, Completed: map[string]ParameterTranslationResult{}}
+	if result.ContentURL != "" {
+		snapshot.Completed[""] = ParameterTranslationResult{Status: result.Status, Progress: result.Progress, ContentURL: result.ContentURL}
+	}
+	encoded, _ := json.Marshal(snapshot)
 	return string(encoded)
 }
 
-func PollParameterTranslationVideo(ctx context.Context, task model.VideoTask, channel model.ModelChannel) (VideoTaskPollUpdate, error) {
+func videoTaskParameterTranslation(task model.VideoTask, channel model.ModelChannel) (*ParameterTranslation, parameterTranslationSnapshot, error) {
 	var snapshot parameterTranslationSnapshot
-	if json.Unmarshal([]byte(task.ParameterTranslationSnapshot), &snapshot) != nil || len(snapshot.TaskIDs) == 0 {
-		return VideoTaskPollUpdate{}, errors.New("视频任务自定义查询快照无效")
+	if json.Unmarshal([]byte(task.ParameterTranslationSnapshot), &snapshot) != nil {
+		return nil, snapshot, errors.New("视频任务自定义查询快照无效")
 	}
 	channel.ParameterTranslation, channel.BaseURL, channel.Protocol, channel.Timeout = snapshot.Source, snapshot.BaseURL, snapshot.Protocol, snapshot.Timeout
 	translation, err := NewParameterTranslation(channel, task.Model, snapshot.Variables)
 	if err != nil {
-		return VideoTaskPollUpdate{}, err
+		return nil, snapshot, err
 	}
 	if translation == nil {
-		return VideoTaskPollUpdate{}, errors.New("视频任务快照缺少模型配置")
+		return nil, snapshot, errors.New("视频任务快照缺少模型配置")
+	}
+	return translation, snapshot, nil
+}
+
+func ParameterTranslationVideoContent(ctx context.Context, task model.VideoTask, channel model.ModelChannel) (*http.Response, error) {
+	translation, snapshot, err := videoTaskParameterTranslation(task, channel)
+	if err != nil {
+		return nil, err
+	}
+	taskID := ""
+	if len(snapshot.TaskIDs) > 0 {
+		taskID = snapshot.TaskIDs[0]
+	}
+	if taskID != "" && snapshot.Completed[taskID].ContentURL == "" {
+		result, err := translation.Send(ctx, "video", true, taskID)
+		if err != nil {
+			return nil, err
+		}
+		if len(result.Body) == 0 {
+			return nil, errors.New("视频查询接口没有返回视频文件")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{result.ContentType}}, Body: io.NopCloser(bytes.NewReader(result.Body))}, nil
+	}
+	request, _, err := translation.request(ctx, taskID != "", taskID)
+	if err != nil {
+		return nil, err
+	}
+	content, err := url.Parse(snapshot.Completed[taskID].ContentURL)
+	if err != nil || content.User != nil || content.Scheme != request.URL.Scheme || content.Host != request.URL.Host {
+		return nil, errors.New("视频内容地址无效")
+	}
+	params := request.URL.Query()
+	maps.Copy(params, content.Query())
+	content.RawQuery = params.Encode()
+	request.URL, request.Method = content, http.MethodGet
+	request.Body, request.GetBody, request.ContentLength = nil, nil, 0
+	return translation.Client.Do(request)
+}
+
+func PollParameterTranslationVideo(ctx context.Context, task model.VideoTask, channel model.ModelChannel) (VideoTaskPollUpdate, error) {
+	translation, snapshot, err := videoTaskParameterTranslation(task, channel)
+	if err != nil {
+		return VideoTaskPollUpdate{}, err
+	}
+	if len(snapshot.TaskIDs) == 0 {
+		return VideoTaskPollUpdate{}, errors.New("视频任务自定义查询快照无效")
 	}
 	if snapshot.Completed == nil {
 		snapshot.Completed = map[string]ParameterTranslationResult{}
@@ -364,7 +504,7 @@ func PollParameterTranslationVideo(ctx context.Context, task model.VideoTask, ch
 				update.ErrorDetail = err.Error()
 			}
 			if result.Status == "completed" {
-				snapshot.Completed[id] = result
+				snapshot.Completed[id] = ParameterTranslationResult{Status: result.Status, Progress: result.Progress, URLs: result.URLs[:min(1, len(result.URLs))], ContentURL: result.ContentURL, StatusCode: result.StatusCode}
 			}
 		}
 		progress += result.Progress
@@ -376,8 +516,6 @@ func PollParameterTranslationVideo(ctx context.Context, task model.VideoTask, ch
 		update.Status, update.Progress = "completed", 100
 		if len(result.URLs) > 0 {
 			update.VideoURL = result.URLs[0]
-		} else if len(result.Body) > 0 {
-			update.VideoURL = "data:" + strings.Split(result.ContentType, ";")[0] + ";base64," + base64.StdEncoding.EncodeToString(result.Body)
 		}
 	}
 	encoded, _ := json.Marshal(snapshot)
@@ -685,6 +823,7 @@ type ParameterTranslationResult struct {
 	Status       string
 	Progress     int
 	URLs         []string
+	ContentURL   string `json:",omitempty"`
 	Body         []byte
 	ContentType  string
 	ResponseBody string
@@ -724,6 +863,9 @@ func (translation *ParameterTranslation) Send(ctx context.Context, kind string, 
 	_ = json.Unmarshal(payload, &data)
 	if data != nil {
 		result.ResponseBody = string(payload)
+		if kind == "video" {
+			result.ResponseBody = string(workflowLogJSON(result.ResponseBody, ""))
+		}
 	}
 	if responseType == "text" {
 		data = string(payload)
@@ -813,7 +955,7 @@ func (translation *ParameterTranslation) Send(ctx context.Context, kind string, 
 		if result.ContentType == "" {
 			result.ContentType = http.DetectContentType(payload)
 		}
-		if download && !strings.HasPrefix(result.ContentType, "video/") {
+		if (kind == "video" || download) && !strings.HasPrefix(result.ContentType, "video/") {
 			result.ContentType = "video/mp4"
 		}
 		return result, nil
@@ -836,6 +978,14 @@ func (translation *ParameterTranslation) Send(ctx context.Context, kind string, 
 	}
 	result.URLs = ParameterTranslationMediaURLs(value, kind, mimeType, 0)
 	if kind == "video" {
+		if len(result.URLs) > 0 && strings.HasPrefix(result.URLs[0], "data:video/") {
+			result.Body, result.ContentType, err = readWorkflowMedia(ctx, result.URLs[0], 0)
+			if err != nil {
+				return result, errors.New("接口返回的视频编码无效")
+			}
+			result.URLs, result.ResponseBody = nil, ""
+			return result, nil
+		}
 		var content *url.URL
 		if len(result.URLs) == 1 {
 			if target, err := url.Parse(result.URLs[0]); err == nil && target.User == nil && target.Scheme == request.URL.Scheme && target.Host == request.URL.Host {
@@ -847,19 +997,12 @@ func (translation *ParameterTranslation) Send(ctx context.Context, kind string, 
 		defaultResult := goja.IsUndefined(selector) || goja.IsNull(selector) || (selector.ExportType() == reflect.TypeFor[string]() && selector.String() == "")
 		if len(result.URLs) == 0 && query && defaultResult && request.Method == http.MethodGet && taskID != "" && strings.HasSuffix(request.URL.EscapedPath(), "/videos/"+strings.ReplaceAll(url.QueryEscape(taskID), "+", "%20")) {
 			target := *request.URL
-			target.Path, target.RawPath = target.Path+"/content", target.EscapedPath()+"/content"
+			target.Path, target.RawPath, target.RawQuery = target.Path+"/content", target.EscapedPath()+"/content", ""
 			content = &target
 		}
 		if content != nil {
-			params := request.URL.Query()
-			maps.Copy(params, content.Query())
-			content.RawQuery = params.Encode()
-			contentRequest := request.Clone(ctx)
-			contentRequest.URL, contentRequest.Method = content, http.MethodGet
-			contentRequest.Body, contentRequest.GetBody, contentRequest.ContentLength = nil, nil, 0
-			downloaded, err := translation.Send(ctx, kind, query, taskID, contentRequest)
-			downloaded.ResponseBody = firstNonEmpty(downloaded.ResponseBody, result.ResponseBody)
-			return downloaded, err
+			result.ContentURL, result.URLs = content.String(), nil
+			return result, nil
 		}
 	}
 	if len(result.URLs) == 0 {

@@ -1,7 +1,9 @@
 import axios from "axios";
 import { nanoid } from "nanoid";
+import { readUCloudError } from "./ucloud";
+import { mediaLogCopy } from "./generation-logs";
 import { WorkflowRequestError } from "./workflow-generation";
-import { BrowserParameterTranslation, findParameterTranslation, translationBody, translationHeaders, translationMediaAddress, type MatchedTranslation, type TranslationInput, type TranslationResult } from "./channel-parameter-translation";
+import { BrowserParameterTranslation, findParameterTranslation, normalizeTranslationAspectRatio, translationBody, translationHeaders, translationMediaAddress, type MatchedTranslation, type TranslationInput, type TranslationResult } from "./channel-parameter-translation";
 
 import { dataUrlToFile, readFileAsDataUrl } from "@/lib/image-utils";
 import { isMiniMaxH3Config, normalizeMiniMaxH3Duration, normalizeMiniMaxH3Ratio, normalizeMiniMaxH3Resolution } from "@/lib/minimax-video";
@@ -9,11 +11,10 @@ import { modelChannelAttributionHeaders } from "@/lib/model-channel";
 import { PLATFORM_CHANNEL_PREFIX } from "@/lib/model-catalog";
 import { dataUrlToGeminiInlineData, geminiActionUrl, geminiDirectHeaders, geminiErrorMessage, geminiOperationUrl, isGeminiConfig, isGeminiVideoModel } from "@/lib/gemini";
 import { isGeminiVeo31Model, normalizeGeminiVideoDuration, normalizeGeminiVideoRatio, normalizeGeminiVideoResolution } from "@/lib/gemini-video";
-import { boolConfig, isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio } from "@/lib/seedance-video";
-import { isKIEGrokVideoModel, isKIEKlingV3Config, kieKlingOmniVariant } from "./protocols/kling-models";
+import { ARK_SEEDANCE_REFERENCE_LIMITS, boolConfig, isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio } from "@/lib/seedance-video";
 import { autoDLBaseUrl, getAutoDLCapabilities } from "@/lib/autodl";
 import { fetchAutoDLWorkflow } from "./autodl";
-import { isAgnesVideoV25Model, isCogVideoX3Model, modelKey, normalizeCogVideoX3Duration, supportsVideoAudioGeneration } from "@/lib/video-model-capabilities";
+import { isAgnesVideoV25Model, isCogVideoX3Model, isWan3VideoModel, modelKey, SEEDANCE_25_FLASH, normalizeCogVideoX3Duration, supportsVideoAudioGeneration, videoDurationOptionsForModel } from "@/lib/video-model-capabilities";
 import { resolveMediaUrl, uploadMediaFile, uploadRemoteMediaToServer } from "@/services/file-storage";
 import { autoSyncToCloud, imageToDataUrl, resolveImageUrl } from "@/services/image-storage";
 import { buildApiUrl, channelIdForActiveModel, channelProtocolForConfig, channelRouteHeader, directAIProviderForConfig, localChannelForActiveModel, type AiConfig, type VideoElementReference } from "@/stores/use-config-store";
@@ -21,14 +22,14 @@ import { useUserStore } from "@/stores/use-user-store";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 
-export type VideoResponse = { parameter_translation?: boolean; translationSnapshot?: LocalVideoTranslationSnapshot; id: string; task_id?: string; video_id?: string; source_id?: string; sourceId?: string; channelId?: string; userChannelId?: string; channelName?: string; workflowRef?: string; channel_id?: string; user_channel_id?: string; channel_name?: string; status?: string; video_url?: string; url?: string; storageKey?: string; progress?: number; error?: { message?: string }; size?: string; seconds?: string; model?: string; created_at?: string | number; createdAt?: string | number; started_at?: string | number; startedAt?: string | number; request_body?: string };
+export type VideoResponse = { parameter_translation?: boolean; translationSnapshot?: LocalVideoTranslationSnapshot; id: string; task_id?: string; draft?: boolean; draft_task_id?: string; video_id?: string; source_id?: string; sourceId?: string; channelId?: string; userChannelId?: string; channelName?: string; workflowRef?: string; channel_id?: string; user_channel_id?: string; channel_name?: string; status?: string; video_url?: string; url?: string; storageKey?: string; progress?: number; error?: { message?: string }; size?: string; seconds?: string; model?: string; created_at?: string | number; createdAt?: string | number; started_at?: string | number; startedAt?: string | number; request_body?: string };
 type ApiVideoEnvelope = { code: number; data?: VideoResponse | VideoResponse[] | null; msg?: string; message?: string };
 type ApiVideoResponse = VideoResponse | ApiVideoEnvelope;
 export type VideoGenerationResult = { id: string; url: string; durationMs: number; width: number; height: number; bytes: number; mimeType: string; task: VideoResponse };
 type LocalVideoTranslationSnapshot = { match:MatchedTranslation; input:TranslationInput; baseUrl:string; protocol:AiConfig["localChannels"][number]["protocol"]; taskIds:string[]; completed:Record<string,TranslationResult> };
 export type CreatedVideoGenerationTask = { task: VideoResponse; pollId: string; startedAt: number; requestBody: unknown };
 export type VideoProgressHandler = (progress: number, task: VideoResponse) => void;
-export type VideoTaskCreateOptions = { signal?: AbortSignal; onServerTask?: () => void; clientTaskId?: string; source?: "video-workbench" | "canvas"; sourceId?: string };
+export type VideoTaskCreateOptions = { signal?: AbortSignal; onServerTask?: () => void; onRequest?: (body: string) => Promise<void>; clientTaskId?: string; source?: "video-workbench" | "canvas"; sourceId?: string; draftTaskId?: string };
 export const VIDEO_POLL_INTERVAL_MS = 5000;
 
 export class VideoRequestError extends Error {
@@ -37,7 +38,7 @@ export class VideoRequestError extends Error {
     constructor(message: string, detail?: unknown) {
         super(message);
         this.name = "VideoRequestError";
-        this.detail = formatErrorDetail(detail);
+        this.detail = detail == null ? "" : stringifyLogPayload(detail);
     }
 }
 
@@ -57,8 +58,8 @@ function aiVideoPollUrl(config: AiConfig, model: string, id: string) {
         const channel = localChannelForActiveModel(config);
         return geminiOperationUrl(channel?.baseUrl || config.baseUrl, id);
     }
-    if (!usesAccountProxy(config) && isMiniMaxH3Config(config, model)) {
-        return miniMaxApiUrl(config, `/v2/query/video_generation/${encodeURIComponent(id)}`);
+    if (!usesAccountProxy(config) && (isMiniMaxH3Config(config, model) || videoChannelProtocol(config, model) === "ucloud")) {
+        return miniMaxApiUrl(config, `${videoChannelProtocol(config, model) === "ucloud" ? "/minimax" : ""}/v2/query/video_generation/${encodeURIComponent(id)}`);
     }
     if (!usesAccountProxy(config) && isCogVideoX3Model(model)) {
         return aiApiUrl(config, `/async-result/${encodeURIComponent(id)}`);
@@ -119,20 +120,41 @@ export async function requestVideoGeneration(config: AiConfig, prompt: string, r
 export async function createVideoGenerationTask(config: AiConfig, prompt: string, references: ReferenceImage[] | VideoReferenceInput = [], onProgress?: VideoProgressHandler, options?: string | VideoTaskCreateOptions): Promise<CreatedVideoGenerationTask> {
     const model = config.model || config.videoModel;
     const systemPrompt = (config.systemPrompts.video || config.systemPrompt).trim();
+    const key = modelKey(model);
+    const flash = SEEDANCE_25_FLASH.test(key);
+    let createOptions = normalizeVideoTaskCreateOptions(options);
+    if (flash && createOptions.draftTaskId) createOptions = { ...createOptions, draftTaskId: undefined };
+    const draft = !flash && !createOptions.draftTaskId && config.videoMode === "draft" && (key === "apimart-zoe" || key.includes("seedance-2-5") || key.includes("seedance2-5") || key.includes("sd2-5"));
+    if (config.videoMode === "draft" && !draft) config = { ...config, videoMode: "std" };
+    const draftBody = createOptions.draftTaskId
+        ? { model, draft_task_id: createOptions.draftTaskId, resolution_name: "1080p", seconds: config.videoSeconds, video_watermark: boolConfig(config.videoWatermark, false) }
+        : undefined;
+    if (draftBody) await createOptions.onRequest?.(JSON.stringify(draftBody));
     const translation = await findParameterTranslation({...config,model});
-    if (translation) return createTranslatedVideoTask({...config,model},translation,systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt,normalizeVideoReferenceInput(references),normalizeVideoTaskCreateOptions(options),onProgress);
-    const body = await createVideoRequestBody(config, model, systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt, normalizeVideoReferenceInput(references));
+    if (translation) {
+        const created = await createTranslatedVideoTask({...config,model},translation,systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt,normalizeVideoReferenceInput(references),createOptions,onProgress);
+        return { ...created, task: { ...created.task, draft, draft_task_id: draft ? created.task.draft_task_id || created.task.translationSnapshot?.taskIds[0] : undefined } };
+    }
+    const body = draftBody || await createVideoRequestBody(config, model, systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt, normalizeVideoReferenceInput(references));
+    if (draft) {
+        if (body instanceof FormData) {
+            body.set("draft", "true");
+            body.set("resolution_name", "480p");
+        } else {
+            Object.assign(body, { draft: true, resolution_name: "480p" });
+        }
+        await createOptions.onRequest?.(stringifyLogPayload(summarizeVideoRequestBody(body)));
+    }
     const startedAt = Date.now();
     try {
-        const createOptions = normalizeVideoTaskCreateOptions(options);
         const accountProxy = usesAccountProxy(config);
         const headers = { ...aiHeaders(config), ...(accountProxy && createOptions.clientTaskId ? { "X-Client-Video-Task-ID": createOptions.clientTaskId } : {}), ...(accountProxy && createOptions.source ? { "X-Video-Task-Source": createOptions.source } : {}), ...(accountProxy && createOptions.sourceId ? { "X-Video-Task-Source-ID": createOptions.sourceId } : {}) };
         const directProvider = !accountProxy ? directAIProviderForConfig(config) : null;
         const channel = localChannelForActiveModel(config);
         const createUrl = !accountProxy && isGeminiConfig(config, model)
             ? geminiActionUrl(channel?.baseUrl || config.baseUrl, model, "predictLongRunning")
-            : !accountProxy && isMiniMaxH3Config(config, model)
-                ? miniMaxApiUrl(config, "/v2/video_generation")
+            : !accountProxy && (isMiniMaxH3Config(config, model) || videoChannelProtocol(config, model) === "ucloud")
+                ? miniMaxApiUrl(config, `${videoChannelProtocol(config, model) === "ucloud" ? "/minimax" : ""}/v2/video_generation`)
                 : aiApiUrl(config, !accountProxy && (isGrok2APIVideoConfig(config, model) || isCogVideoX3Model(model)) ? "/videos/generations" : "/videos");
         const requestBody = !accountProxy && isGeminiConfig(config, model) ? withoutVideoModel(body) : body;
         createOptions.signal?.throwIfAborted();
@@ -142,7 +164,7 @@ export async function createVideoGenerationTask(config: AiConfig, prompt: string
             : unwrapVideoResponseForConfig(config, model, (await axios.post<ApiVideoResponse>(createUrl, requestBody, { headers, signal: accountProxy ? undefined : createOptions.signal })).data);
         if (!created.id && !created.video_id) throw new Error("视频接口没有返回任务 ID");
         refreshRemoteUser(config);
-        const task = await syncGeneratedVideo(created, config);
+        const task = { ...await syncGeneratedVideo(created, config), draft, draft_task_id: draft ? created.task_id || created.id : undefined };
         if (typeof task.progress === "number") onProgress?.(task.progress, task);
         return { task, pollId: videoPollId(model, task), startedAt, requestBody: body };
     } catch (error) {
@@ -154,42 +176,48 @@ export async function createVideoGenerationTask(config: AiConfig, prompt: string
 
 async function createTranslatedVideoTask(config: AiConfig, match: MatchedTranslation, prompt: string, references: Required<VideoReferenceInput>, options: VideoTaskCreateOptions, onProgress?: VideoProgressHandler): Promise<CreatedVideoGenerationTask> {
     const imageURL = async (image: ReferenceImage) => publicHttpUrl(image.url) || publicHttpUrl(image.dataUrl) || imageToDataUrl(image);
-    const mediaURL = async (media: ReferenceVideo | ReferenceAudio) => translationMediaAddress(await resolveMediaUrl(media.storageKey, media.url));
+    const mediaURL = async (media: ReferenceAudio) => translationMediaAddress(await resolveMediaUrl(media.storageKey, media.url));
     const input: TranslationInput = {
         kind: "video",
         variables: {
             model: config.model,
             prompt,
             size: config.size,
-            aspectRatio: config.size,
+            aspectRatio: normalizeTranslationAspectRatio(config.size),
             resolution: config.vquality,
             seconds: Number(config.videoSeconds),
             mode: config.videoMode,
+            draftTaskId: options.draftTaskId || "",
             negativePrompt: config.videoNegativePrompt,
             generateAudio: boolConfig(config.videoGenerateAudio, true),
             watermark: boolConfig(config.videoWatermark, false),
             images: await Promise.all(references.references.map(imageURL)),
-            videos: await Promise.all(references.videoReferences.map(mediaURL)),
+            videos: await Promise.all(references.videoReferences.map((reference) => elementReferenceToInputUrl({ ...reference, kind: "video" }))),
             audios: await Promise.all(references.audioReferences.map(mediaURL)),
             firstFrame: references.firstFrame ? await imageURL(references.firstFrame) : "",
             lastFrame: references.lastFrame ? await imageURL(references.lastFrame) : "",
         },
     };
+    if (options.draftTaskId || input.variables.mode === "draft") {
+        await options.onRequest?.(stringifyLogPayload(translationBody(config, input)));
+    }
     const startedAt = Date.now();
     let task: VideoResponse;
     if (match.accountProxy) {
         options.signal?.throwIfAborted();
         options.onServerTask?.();
-        const response = await axios.post<ApiVideoResponse>("/api/v1/videos", translationBody(config, input), {
+        const clientTaskId = options.clientTaskId || `client_video_task_${nanoid()}`;
+        const response = await axios.post<Blob>("/api/v1/videos", translationBody(config, input), {
+            responseType: "blob",
             headers: {
                 ...translationHeaders(config, match),
-                ...(options.clientTaskId ? { "X-Client-Video-Task-ID": options.clientTaskId } : {}),
+                "X-Client-Video-Task-ID": clientTaskId,
                 ...(options.source ? { "X-Video-Task-Source": options.source } : {}),
                 ...(options.sourceId ? { "X-Video-Task-Source-ID": options.sourceId } : {}),
             },
-            timeout: match.timeout * 1000,
         });
-        task = unwrapVideoResponseForConfig(config, config.model, response.data);
+        if (response.data.type.includes("json")) task = unwrapVideoResponseForConfig(config, config.model, JSON.parse(await response.data.text()));
+        else task = await cacheProtectedVideo(config, config.model, await pollVideoGenerationTask(clientTaskId), undefined, new Response(response.data));
     } else {
         const translation = await BrowserParameterTranslation.create(config, match, input);
         let result: TranslationResult;
@@ -259,7 +287,7 @@ export async function pollCreatedVideoGenerationTask(config: AiConfig, task: Vid
         if (initialDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, initialDelayMs));
         for (; ;) {
             const polled: VideoResponse = await pollOnce();
-            const video = polled.parameter_translation ? polled : await cacheProtectedVideo(config, model, await cacheProtectedGeminiVideo(config, model, polled));
+            const video = polled.parameter_translation || /^data:/i.test(polled.video_url || polled.url || "") ? await syncGeneratedVideo(polled, config, true) : await cacheProtectedVideo(config, model, await cacheProtectedGeminiVideo(config, model, polled));
             onPoll?.(video);
             if (isFailedVideoStatus(video.status)) throw new VideoRequestError(video.error?.message || "视频生成失败", video);
             if (typeof video.progress === "number") onProgress?.(video.progress, video);
@@ -302,13 +330,19 @@ function videoSyncKey(config: AiConfig, task: VideoResponse) {
 async function syncGeneratedVideo(task: VideoResponse, config: AiConfig, contentResolved = false): Promise<VideoResponse> {
     const url = task.video_url || task.url || "";
     if (task.storageKey || isFailedVideoStatus(task.status) || (!isCompletedVideoStatus(task.status) && !url)) return task;
-    const media = await autoSyncToCloud(`video:${videoSyncKey(config, task)}`, async () => {
-        const model = config.model || config.videoModel;
-        const cached = contentResolved ? task : await cacheProtectedGeminiVideo(config, model, await cacheProtectedVideo(config, model, task));
-        if (cached.storageKey) return { url: cached.video_url || cached.url || url, storageKey: cached.storageKey };
-        return url ? uploadRemoteMediaToServer(url, "video") : null;
-    });
-    return media ? { ...task, url: media.url, video_url: media.url, storageKey: media.storageKey } : task;
+    if (task.parameter_translation && !url) return cacheProtectedVideo(config, config.model || config.videoModel, task);
+    const media = /^data:/i.test(url)
+        ? await uploadMediaFile(url, "generated-video", `video:${videoSyncKey(config, task)}`).catch(() => null)
+        : await autoSyncToCloud(`video:${videoSyncKey(config, task)}`, async () => {
+            const model = config.model || config.videoModel;
+            const cached = contentResolved ? task : await cacheProtectedGeminiVideo(config, model, await cacheProtectedVideo(config, model, task));
+            if (cached.storageKey) return { url: cached.video_url || cached.url || url, storageKey: cached.storageKey };
+            return url ? uploadRemoteMediaToServer(url, "video") : null;
+        });
+    if (!media) return task;
+    const data = (task as { data?: { url?: string }[] }).data;
+    if (Array.isArray(data) && data[0]?.url === url && /^data:/i.test(url)) task = { ...task, data: [{ ...data[0], url: media.url }, ...data.slice(1)] } as VideoResponse;
+    return { ...task, url: media.url, video_url: media.url, storageKey: media.storageKey };
 }
 
 export async function listVideoGenerationTasks(config: AiConfig) {
@@ -331,17 +365,18 @@ function isGrok2APIVideoConfig(config: AiConfig, model: string) {
     return (normalizedModel === "grok-imagine-video" || normalizedModel === "grok-imagine-video-1.5") && videoChannelProtocol(config, model) === "grok2api";
 }
 
-export async function cacheProtectedVideo(config: AiConfig, model: string, task: VideoResponse, contentRequest?: RequestInit) {
+export async function cacheProtectedVideo(config: AiConfig, model: string, task: VideoResponse, contentRequest?: RequestInit, contentResponse?: Response) {
     const url = task.video_url || task.url || "";
     const needsTaskContent = !url && ("object" in task && task.object === "video");
     const needsContentURL = /\/videos\/[^/?]+\/content(?:[?#]|$)/.test(contentRequest ? new URL(url).pathname : url);
     if (!isCompletedVideoStatus(task.status) || task.storageKey || (!needsTaskContent && !needsContentURL)) return task;
     const taskId = task.task_id || task.id || task.video_id || "";
-    const response = await fetch(contentRequest ? url : `${aiApiUrl(config, `/videos/${encodeURIComponent(taskId)}/content`)}?model=${encodeURIComponent(model)}`, contentRequest || { headers: aiHeaders(config) });
+    const response = contentResponse ?? await fetch(contentRequest ? url : `${aiApiUrl(config, `/videos/${encodeURIComponent(taskId)}/content`)}?model=${encodeURIComponent(model)}`, contentRequest || { headers: aiHeaders(config) });
     if (!response.ok) throw new VideoRequestError(`视频内容下载失败：${response.status}`, task);
     const blob = await response.blob();
-    if (contentRequest && (!blob.size || /json|^text\//i.test(blob.type))) throw new VideoRequestError("视频内容接口没有返回媒体文件", task);
-    const media = await uploadMediaFile(contentRequest && !blob.type.startsWith("video/") ? new Blob([blob], { type: "video/mp4" }) : blob, "generated-video", `video-content:${videoSyncKey(config, task)}`);
+    const translatedContent = task.parameter_translation && !url;
+    if ((contentRequest || translatedContent) && (!blob.size || /json|^text\//i.test(blob.type))) throw new VideoRequestError("视频内容接口没有返回媒体文件", task);
+    const media = await uploadMediaFile((contentRequest || translatedContent) && !blob.type.startsWith("video/") ? new Blob([blob], { type: "video/mp4" }) : blob, "generated-video", `video-content:${videoSyncKey(config, task)}`);
     return { ...task, url: media.url, video_url: media.url, storageKey: media.storageKey };
 }
 
@@ -355,7 +390,7 @@ async function createGrok2APIVideoRequestBody(config: AiConfig, model: string, p
     const aspectRatio = normalizeSeedanceRatio(config.size);
     if (aspectRatio !== "adaptive") body.aspect_ratio = aspectRatio;
 
-    const urls = await Promise.all(input.references.map((reference) => imageToDataUrl(reference)));
+    const urls = await Promise.all(input.references.map(imageToAgnesReference));
     if (urls.length === 1) body.image = { url: urls[0] };
     else if (urls.length > 1) body.reference_images = urls.map((url) => ({ url }));
 
@@ -406,37 +441,12 @@ async function createVideoRequestBody(config: AiConfig, model: string, prompt: s
             ...(lastFrame ? { last_frame_url: lastFrame } : {}),
         };
     }
-    if (videoChannelProtocol(config, model) === "tokendance") {
-        const { autoDLReferenceURL } = await import("./direct-ai");
-        const referenceURL = (reference: ReferenceImage | ReferenceVideo | ReferenceAudio) => autoDLReferenceURL(reference, "TokenDance");
-        const [images, videos, audios, firstFrame, lastFrame] = await Promise.all([
-            Promise.all(input.references.map(referenceURL)),
-            Promise.all(input.videoReferences.map(referenceURL)),
-            Promise.all(input.audioReferences.map(referenceURL)),
-            input.firstFrame ? referenceURL(input.firstFrame) : Promise.resolve(""),
-            input.lastFrame ? referenceURL(input.lastFrame) : Promise.resolve(""),
-        ]);
-        return {
-            model,
-            prompt,
-            seconds: normalizeVideoSecondsForModel(model, config.videoSeconds),
-            size: normalizeSeedanceRatio(config.size),
-            resolution_name: normalizeVideoResolution(config.vquality),
-            video_generate_audio: boolConfig(config.videoGenerateAudio, false),
-            video_watermark: boolConfig(config.videoWatermark, false),
-            character_orientation: normalizeCharacterOrientation(config.videoCharacterOrientation),
-            ...(images.length ? { "input_reference[]": images } : {}),
-            ...(videos.length ? { "video_reference[]": videos } : {}),
-            ...(audios.length ? { "audio_reference[]": audios } : {}),
-            ...(firstFrame ? { first_frame_url: firstFrame } : {}),
-            ...(lastFrame ? { last_frame_url: lastFrame } : {}),
-        };
-    }
+    const tokenDance = videoChannelProtocol(config, model) === "tokendance";
     if (videoChannelProtocol(config, model) === "ark") return createArkSeedanceVideoRequestBody(config, model, prompt, input);
     const size = normalizeVideoSize(config.size);
     if (isGeminiVideoModel(model) && isGeminiConfig(config, model)) return createGeminiVeoRequestBody(config, model, prompt, input);
     if (isGrok2APIVideoConfig(config, model)) return createGrok2APIVideoRequestBody(config, model, prompt, input);
-    if (isMiniMaxH3Config(config, model)) return createMiniMaxH3VideoRequestBody(config, model, prompt, input);
+    if (isMiniMaxH3Config(config, model) || videoChannelProtocol(config, model) === "ucloud") return createMiniMaxH3VideoRequestBody(config, model, prompt, input);
     if (isCogVideoX3Model(model)) return createCogVideoX3RequestBody(config, model, prompt, input);
     if (isAgnesVideoV25Model(model)) return createAgnesVideoV25RequestBody(config, model, prompt, input);
     if (isAgnesVideoModel(model)) {
@@ -460,13 +470,9 @@ async function createVideoRequestBody(config: AiConfig, model: string, prompt: s
     }
 
     const klingV26 = isAPIMartKlingV26VideoConfig(config, model);
-    const apimartKlingV3 = isAPIMartKlingV3VideoConfig(config, model);
-    const apimartMotionControl = isAPIMartKlingMotionControlVideoConfig(config, model);
-    const kieKlingV3 = isKIEKlingV3Config(config, model);
-    const kieKlingOmni = kieKlingOmniVariant(config, model);
-    const kieMotionControl = isKIEKlingMotionControlVideoConfig(config, model);
-    const motionControl = apimartMotionControl || kieMotionControl;
-    const klingV3 = apimartKlingV3 || kieKlingV3;
+    const klingV3 = isAPIMartKlingV3VideoConfig(config, model);
+    const apimartWan3 = videoChannelProtocol(config, model) === "apimart" && isWan3VideoModel(model);
+    const motionControl = isAPIMartKlingMotionControlVideoConfig(config, model);
     const kling = klingV26 || klingV3;
     const body = new FormData();
     body.append("model", model);
@@ -475,49 +481,50 @@ async function createVideoRequestBody(config: AiConfig, model: string, prompt: s
         body.append("mode", klingV3 ? normalizeKlingV3Mode(config.videoMode) : normalizeKlingV26Mode(config.videoMode));
         body.append("duration", klingV3 ? normalizeKlingV3Duration(config.videoSeconds) : normalizeKlingV26Duration(config.videoSeconds));
         body.append("aspect_ratio", normalizeKlingV26AspectRatio(config.size));
-        if (!kieKlingV3 && config.videoNegativePrompt?.trim()) body.append("negative_prompt", config.videoNegativePrompt.trim());
-        if (klingV3 && kieKlingOmni !== "transformation" && boolConfig(config.videoMultiShot, false)) {
+        if (config.videoNegativePrompt?.trim()) body.append("negative_prompt", config.videoNegativePrompt.trim());
+        if (klingV3 && boolConfig(config.videoMultiShot, false)) {
             body.append("multi_shot", "true");
-            const supportsSmartShots = !kieKlingV3 || kieKlingOmni === "text-to-video" || kieKlingOmni === "image-to-video";
-            if (!supportsSmartShots) {
-                body.append("multi_prompt", JSON.stringify(normalizeKIEKlingMultiPrompt(config.videoMultiPrompt)));
-            } else {
-                const shotType = normalizeKlingShotType(config.videoShotType);
-                body.append("shot_type", shotType);
-                if (shotType === "customize") body.append("multi_prompt", JSON.stringify(kieKlingV3 ? normalizeKIEKlingMultiPrompt(config.videoMultiPrompt) : normalizeKlingMultiPrompt(config.videoMultiPrompt)));
-            }
+            const shotType = normalizeKlingShotType(config.videoShotType);
+            body.append("shot_type", shotType);
+            if (shotType === "customize") body.append("multi_prompt", JSON.stringify(normalizeKlingMultiPrompt(config.videoMultiPrompt)));
         }
-        if (klingV3 && kieKlingOmni !== "transformation") {
-            const elementList = await (kieKlingV3 ? normalizeKIEKlingElementList(config.videoElementList) : normalizeKlingElementList(config.videoElementList));
+        if (klingV3) {
+            const elementList = await normalizeKlingElementList(config.videoElementList);
             if (elementList.length) body.append("element_list", JSON.stringify(elementList));
         }
-    } else if (apimartMotionControl) {
+    } else if (motionControl) {
         body.append("mode", normalizeAPIMartKlingMotionControlMode(config.vquality));
     } else {
-        if (!kieMotionControl && !isGeminiOmniFlashVideoModel(model)) {
+        if (!isGeminiOmniFlashVideoModel(model)) {
             const seconds = isSeedanceVideoConfig(config)
                 ? String(normalizeSeedanceDuration(config.videoSeconds, (modelKey(model).includes("seedance-2-5") || modelKey(model).includes("seedance2-5") || modelKey(model).includes("sd2-5")) ? 30 : 15))
                 : normalizeVideoSecondsForModel(model, config.videoSeconds);
             body.append("seconds", seconds);
         }
-        if (isSeedanceVideoConfig(config)) body.append("size", normalizeSeedanceRatio(config.size));
+        if (tokenDance || isSeedanceVideoConfig(config)) body.append("size", normalizeSeedanceRatio(config.size));
         else if (size) body.append("size", size);
-        body.append("resolution_name", normalizeVideoResolution(config.vquality));
-        if (isKIEGrokVideoModel(config, model)) body.append("mode", normalizeGrokVideoMode(config.videoMode));
-        else body.append("preset", "normal");
+        body.append("resolution_name", modelKey(model) === "magi-2" && videoChannelProtocol(config, model) === "apimart" ? "1080p" : normalizeVideoResolution(config.vquality));
+        body.append("preset", "normal");
     }
-    if (motionControl) body.append("character_orientation", normalizeCharacterOrientation(config.videoCharacterOrientation));
-    if (supportsVideoAudioGeneration(model)) body.append("video_generate_audio", String(boolConfig(config.videoGenerateAudio, false)));
-    const imageReferenceLimit = kieKlingOmni === "text-to-video" ? 0 : kieKlingOmni === "reference-to-video" ? input.references.length : kieKlingOmni === "transformation" ? 4 : kling ? 2 : 9;
+    if (tokenDance || motionControl) body.append("character_orientation", normalizeCharacterOrientation(config.videoCharacterOrientation));
+    if (tokenDance || apimartWan3 || supportsVideoAudioGeneration(model)) body.append("video_generate_audio", String(boolConfig(config.videoGenerateAudio, false)));
+    if (tokenDance) body.append("video_watermark", String(boolConfig(config.videoWatermark, false)));
+    const imageReferenceLimit = kling ? 2
+        : (modelKey(model) === "happywan" || modelKey(model) === "happywan-prime") && videoChannelProtocol(config, model) === "apimart" ? 50
+        : modelKey(model) === "apimart-zoe" && videoChannelProtocol(config, model) === "apimart" ? ARK_SEEDANCE_REFERENCE_LIMITS.images : 10;
     const files = await Promise.all(input.references.slice(0, imageReferenceLimit).map(imageReferenceToFormValue));
     files.forEach((file) => body.append("input_reference[]", file));
     if (!kling && input.firstFrame) body.append("first_frame_url", await imageReferenceToFormValue(input.firstFrame));
     if (!kling && input.lastFrame) body.append("last_frame_url", await imageReferenceToFormValue(input.lastFrame));
-    const videoFiles = kling && kieKlingOmni !== "reference-to-video" && kieKlingOmni !== "transformation" ? [] : await Promise.all(input.videoReferences.slice(0, kieKlingOmni ? 1 : input.videoReferences.length).map(mediaReferenceToFormValue));
+    const videoFiles = kling ? [] : await Promise.all(input.videoReferences.map(mediaReferenceToFormValue));
     videoFiles.forEach((file) => body.append("video_reference[]", file));
     const audioFiles = kling ? [] : await Promise.all(input.audioReferences.map(mediaReferenceToFormValue));
     audioFiles.forEach((file) => body.append("audio_reference[]", file));
     return body;
+}
+
+function referenceInputUrl(url: string, storageKey?: string) {
+    return url.startsWith("blob:") && storageKey?.includes(":inline:") ? translationMediaAddress(url) : url;
 }
 
 async function createArkSeedanceVideoRequestBody(config: AiConfig, model: string, prompt: string, input: Required<VideoReferenceInput>) {
@@ -526,8 +533,8 @@ async function createArkSeedanceVideoRequestBody(config: AiConfig, model: string
         input.firstFrame ? imageToAgnesReference(input.firstFrame) : "",
         input.lastFrame ? imageToAgnesReference(input.lastFrame) : "",
     ]);
-    const videos = input.videoReferences.map((item) => item.url).filter(Boolean);
-    const audios = input.audioReferences.map((item) => item.url).filter(Boolean);
+    const [videos, audios] = await Promise.all([input.videoReferences, input.audioReferences].map(items =>
+        Promise.all(items.filter(item => item.url).map(item => referenceInputUrl(item.url, item.storageKey)))));
     return {
         model,
         prompt,
@@ -545,10 +552,11 @@ async function createArkSeedanceVideoRequestBody(config: AiConfig, model: string
 }
 
 async function createMiniMaxH3VideoRequestBody(config: AiConfig, model: string, prompt: string, input: Required<VideoReferenceInput>) {
+    const ucloud = videoChannelProtocol(config, model) === "ucloud";
     const hasFrames = Boolean(input.firstFrame || input.lastFrame);
     const hasReferences = Boolean(input.references.length || input.videoReferences.length || input.audioReferences.length);
     if (hasFrames && hasReferences) throw new VideoRequestError("MiniMax-H3 首尾帧不能与参考图片、视频或音频同时使用");
-    if (input.audioReferences.length && !input.references.length && !input.videoReferences.length) {
+    if (!ucloud && input.audioReferences.length && !input.references.length && !input.videoReferences.length) {
         throw new VideoRequestError("MiniMax-H3 参考音频需要同时提供参考图片或参考视频");
     }
 
@@ -572,11 +580,12 @@ async function createMiniMaxH3VideoRequestBody(config: AiConfig, model: string, 
     }
 
     const selectedRatio = normalizeMiniMaxH3Ratio(config.size);
+    const ucloudDuration = Math.floor(Number(config.videoSeconds) || 5);
     return {
         model,
         content,
-        resolution: normalizeMiniMaxH3Resolution(config.vquality),
-        duration: normalizeMiniMaxH3Duration(config.videoSeconds),
+        resolution: ucloud && config.vquality.trim().toLowerCase() === "4k" ? "4K" : normalizeMiniMaxH3Resolution(config.vquality),
+        duration: ucloud ? ucloudDuration : normalizeMiniMaxH3Duration(config.videoSeconds),
         ratio: hasFrames ? "adaptive" : !hasReferences && selectedRatio === "adaptive" ? "16:9" : selectedRatio,
     };
 }
@@ -626,16 +635,8 @@ function isAPIMartKlingMotionControlVideoConfig(config: AiConfig, model: string)
     return isAPIMartKlingVideoConfig(config, model, "kling-v2-6-motion-control") || isAPIMartKlingVideoConfig(config, model, "kling-v3-motion-control");
 }
 
-function isKIEKlingMotionControlVideoConfig(config: AiConfig, model: string) {
-    return isKIEKlingVideoConfig(config, model, "kling-2-6-motion-control") || isKIEKlingVideoConfig(config, model, "kling-3-0-motion-control");
-}
-
 function isAPIMartKlingVideoConfig(config: AiConfig, model: string, key: string) {
     return modelKey(model) === key && videoChannelProtocol(config, model) === "apimart";
-}
-
-function isKIEKlingVideoConfig(config: AiConfig, model: string, key: string) {
-    return modelKey(model) === key && videoChannelProtocol(config, model) === "kie";
 }
 
 function videoChannelProtocol(config: AiConfig, model: string) {
@@ -662,10 +663,6 @@ function normalizeKlingV3Mode(value: string) {
     return value === "4k" ? "4k" : value === "pro" ? "pro" : "std";
 }
 
-function normalizeGrokVideoMode(value: string) {
-    return value === "fun" || value === "spicy" ? value : "normal";
-}
-
 function normalizeKlingV3Duration(value: string) {
     const seconds = Math.floor(Number(value) || 3);
     return String(Math.max(3, Math.min(15, seconds)));
@@ -678,11 +675,6 @@ function normalizeKlingShotType(value: string) {
 function normalizeKlingMultiPrompt(value: AiConfig["videoMultiPrompt"] | undefined) {
     const items = Array.isArray(value) && value.length ? value : [{ prompt: "", duration: "1" }];
     return items.map((item, index) => ({ index: index + 1, prompt: item?.prompt || "", duration: normalizeKlingMultiPromptDuration(item?.duration) }));
-}
-
-function normalizeKIEKlingMultiPrompt(value: AiConfig["videoMultiPrompt"] | undefined) {
-    const items = Array.isArray(value) && value.length ? value : [{ prompt: "", duration: "1" }];
-    return items.map((item) => ({ prompt: item?.prompt || "", duration: normalizeKlingMultiPromptDuration(item?.duration) }));
 }
 
 function normalizeKlingMultiPromptDuration(value: string | undefined) {
@@ -703,19 +695,6 @@ async function normalizeKlingElementList(value: AiConfig["videoElementList"] | u
     return result;
 }
 
-async function normalizeKIEKlingElementList(value: AiConfig["videoElementList"] | undefined) {
-    const items = Array.isArray(value) ? value.slice(0, 3) : [];
-    const result = [];
-    for (const item of items) {
-        const refs = Array.isArray(item?.references) ? item.references.slice(0, 4) : [];
-        if (!refs.length) continue;
-        const references = (await Promise.all(refs.map(async (reference) => ({ kind: reference.kind, url: await elementReferenceToInputUrl(reference) })))).filter((reference) => reference.url).slice(0, 4);
-        if (!references.length) continue;
-        result.push({ name: item.name || "", description: item.description || "", references });
-    }
-    return result;
-}
-
 async function elementReferenceToInputUrl(reference: VideoElementReference) {
     if (reference.kind === "image") {
         const resolvedUrl = await resolveImageUrl(reference.storageKey, "");
@@ -723,11 +702,11 @@ async function elementReferenceToInputUrl(reference: VideoElementReference) {
             const publicUrl = publicHttpUrl(url);
             if (publicUrl) return publicUrl;
         }
-        if (reference.dataUrl) return reference.dataUrl;
+        if (reference.dataUrl && !reference.storageKey?.startsWith("image:inline:")) return reference.dataUrl;
         return imageToDataUrl({ dataUrl: reference.dataUrl || reference.url || resolvedUrl, storageKey: reference.storageKey });
     }
     const resolvedUrl = await resolveMediaUrl(reference.storageKey, reference.url || "");
-    return publicHttpUrl(resolvedUrl) || publicHttpUrl(reference.url) || resolvedUrl || reference.url || "";
+    return referenceInputUrl(publicHttpUrl(resolvedUrl) || publicHttpUrl(reference.url) || resolvedUrl || reference.url || "", reference.storageKey);
 }
 
 function normalizeKlingV26AspectRatio(value: string) {
@@ -829,16 +808,11 @@ function isGeminiOmniFlashVideoModel(model: string) {
 }
 
 function normalizeVideoSecondsForModel(model: string, value: string) {
-    const seconds = Number(normalizeVideoSeconds(value));
-    const key = modelKey(model);
-    if (key.includes("sora-2")) return closestAllowedSeconds(seconds, [4, 8, 12, 16, 20]);
-    if (key.includes("veo3-1") || key.includes("veo-3-1")) return closestAllowedSeconds(seconds, [4, 6, 8]);
-    if (key.includes("minimax-hailuo-02")) return closestAllowedSeconds(seconds, [5, 10]);
-    if (key.includes("minimax-hailuo-2-3")) return closestAllowedSeconds(seconds, [6, 10]);
-    if (key.includes("omni-flash-ext")) return closestAllowedSeconds(seconds, [4, 6, 8, 10]);
-    if (key.includes("wan2-5") || key.includes("wan2.5")) return closestAllowedSeconds(seconds, [5, 10]);
-    if (key === "wan2-6") return closestAllowedSeconds(seconds, [5, 10, 15]);
-    return String(seconds);
+    const options = videoDurationOptionsForModel(model);
+    if (options?.includes(-1) && value.trim() === "-1") return "-1";
+    const max = options ? Math.max(...options) : 30;
+    const seconds = Math.max(1, Math.min(max, Math.floor(Number(value) || 6)));
+    return options ? closestAllowedSeconds(seconds, options) : String(seconds);
 }
 
 function closestAllowedSeconds(seconds: number, allowed: number[]) {
@@ -881,18 +855,25 @@ function unwrapVideoResponseForConfig(config: AiConfig, model: string, payload: 
     const data = (payload as ApiVideoEnvelope).data;
     if ((payload as VideoResponse).parameter_translation || data && !Array.isArray(data) && data.parameter_translation) return unwrapVideoResponse(payload);
     if (isGeminiVideoModel(model) && isGeminiConfig(config, model)) return normalizeGeminiVideoResponse(payload);
-    if (isMiniMaxH3Config(config, model)) {
+    if (isMiniMaxH3Config(config, model) || videoChannelProtocol(config, model) === "ucloud") {
+        const ucloud = videoChannelProtocol(config, model) === "ucloud";
         const root = payload as unknown as Record<string, unknown>;
         const task = root.task && typeof root.task === "object" ? root.task as Record<string, unknown> : null;
         if (task) {
             const content = task.content && typeof task.content === "object" ? task.content as Record<string, unknown> : {};
+            const failed = ucloud && ["failed", "cancelled", "blocked"].includes(firstString(task.status));
             return normalizeVideoResponse({
                 ...task,
                 task_id: firstString(task.id),
+                ...(failed ? { status: "failed", error: task.error || { message: firstString(task.error_message) || "UCloud 视频任务失败" } } : {}),
                 video_url: firstString(content.url, task.video_url),
                 seconds: task.duration == null ? undefined : String(task.duration),
                 size: firstString(task.resolution, task.size),
             });
+        }
+        if (ucloud && !isVideoEnvelope(payload)) {
+            const message = readUCloudError(payload);
+            if (message) throw new VideoRequestError(message, payload);
         }
     }
     return unwrapVideoResponse(payload);
@@ -963,7 +944,7 @@ function geminiVideoUri(value: unknown, depth = 0): string {
 
 async function cacheProtectedGeminiVideo(config: AiConfig, model: string, task: VideoResponse) {
     const url = task.video_url || task.url || "";
-    if (!isGeminiConfig(config, model) || !isCompletedVideoStatus(task.status) || task.storageKey || !url) return task;
+    if (!isGeminiConfig(config, model) || !isCompletedVideoStatus(task.status) || task.storageKey || !url || /^data:/i.test(url)) return task;
     const localTaskId = task.id || task.task_id || "";
     const response = await fetch(
         usesAccountProxy(config) ? `${aiApiUrl(config, `/videos/${encodeURIComponent(localTaskId)}/content`)}?model=${encodeURIComponent(model)}` : url,
@@ -986,9 +967,10 @@ function isVideoEnvelope(payload: ApiVideoResponse): payload is ApiVideoEnvelope
 
 function readAxiosError(error: unknown, fallback: string) {
     if (error instanceof VideoRequestError) return { message: error.message, detail: error.detail || error.stack || error.message };
-    if (axios.isAxiosError<{ error?: { message?: string }; msg?: string; code?: number }>(error)) {
+    if (axios.isAxiosError<{ error?: string | { message?: string }; msg?: string; Message?: string; code?: number }>(error)) {
         const responseData = error.response?.data;
-        return { message: responseData?.msg || responseData?.error?.message || (error.response?.status ? `${fallback}：${error.response.status}` : fallback), detail: responseData || error.message };
+        const message = typeof responseData?.error === "string" ? responseData.error : responseData?.error?.message;
+        return { message: responseData?.msg || message || responseData?.Message || (error.response?.status ? `${fallback}：${error.response.status}` : fallback), detail: responseData || error.message };
     }
     return { message: error instanceof Error ? error.message : fallback, detail: error instanceof Error ? error.stack || error.message : error };
 }
@@ -1033,51 +1015,20 @@ function summarizeVideoRequestBody(value: unknown) {
     return value;
 }
 
-function formatErrorDetail(detail: unknown) {
-    if (detail == null) return "";
-    if (typeof detail === "string") return detail;
-    try {
-        return JSON.stringify(detail, null, 2);
-    } catch {
-        return String(detail);
-    }
-}
-
 function stringifyLogPayload(value: unknown) {
-    if (typeof value === "string") return value;
+    if (typeof value === "string") return mediaLogCopy(value, true);
     try {
-        const cloned = JSON.parse(JSON.stringify(value)) as unknown;
-        redactLogMedia(cloned);
-        return JSON.stringify(cloned, null, 2);
+        return JSON.stringify(mediaLogCopy(value, true), null, 2);
     } catch {
-        return String(value || "");
+        return "";
     }
 }
 
-function redactLogMedia(value: unknown) {
-    if (!value || typeof value !== "object") return;
-    if (Array.isArray(value)) {
-        value.forEach(redactLogMedia);
-        return;
-    }
-    const record = value as Record<string, unknown>;
-    for (const key of Object.keys(record)) {
-        const item = record[key];
-        if (typeof item === "string" && (item.startsWith("data:image/") || item.startsWith("data:video/") || item.startsWith("data:audio/") || item.includes("data:image/") || item.includes("data:video/") || item.includes("data:audio/") || item.length > 2048 && looksLikeBase64(item))) {
-            record[key] = `[redacted media/string len=${item.length}]`;
-            continue;
-        }
-        redactLogMedia(item);
-    }
-}
-
-function looksLikeBase64(value: string) {
-    return /^[A-Za-z0-9+/=]+$/.test(value.slice(0, 200));
-}
 
 function normalizeVideoResponse(value: unknown): VideoResponse {
     const record = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
     const id = firstString(record.id, record.request_id, record.task_id, record.video_id, firstTaskId(record));
+    const result = Array.isArray(record.data) && isCompletedVideoStatus(firstString(record.status, record.state, record.task_status)) ? record.data[0]?.url : "";
     return {
         ...(record as VideoResponse),
         id,
@@ -1089,7 +1040,7 @@ function normalizeVideoResponse(value: unknown): VideoResponse {
         userChannelId: firstString(record.userChannelId, record.user_channel_id),
         channelName: firstString(record.channelName, record.channel_name),
         status: firstString(record.status, record.state, record.task_status),
-        video_url: firstString(record.video_url, record.videoUrl, record.remixed_from_video_id, record.output_url, record.download_url, firstVideoUrl(record)),
+        video_url: firstString(record.video_url, record.videoUrl, record.remixed_from_video_id, record.output_url, record.download_url, firstVideoUrl(record), /^data:(video\/|application\/octet-stream;)/i.test(result) ? result : ""),
         progress: typeof record.progress === "number" ? record.progress : (typeof record.progress === "string" ? parseFloat(record.progress) : undefined),
     };
 }

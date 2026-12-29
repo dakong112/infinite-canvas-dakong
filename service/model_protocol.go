@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"net/http"
 	"sort"
 	"strings"
@@ -12,7 +13,6 @@ const (
 	ModelChannelProtocolOpenAI   = "openai"
 	ModelChannelProtocolGrok2API = "grok2api"
 	ModelChannelProtocolAPIMart  = "apimart"
-	ModelChannelProtocolKIE      = "kie"
 	ModelChannelProtocolAutoDL   = "autodl"
 	ModelChannelProtocolArk      = "ark"
 	ModelChannelProtocolTokenDance = "tokendance"
@@ -31,7 +31,7 @@ type modelProtocolRule struct {
 }
 
 var modelProtocolRegistry map[string]modelProtocolAdapter
-var modelProtocolIDs = []string{ModelChannelProtocolOpenAI, ModelChannelProtocolGemini, ModelChannelProtocolGrok2API, ModelChannelProtocolMiniMax, ModelChannelProtocolAPIMart, ModelChannelProtocolKIE, ModelChannelProtocolMiMo, ModelChannelProtocolAutoDL, ModelChannelProtocolArk, ModelChannelProtocolTokenDance}
+var modelProtocolIDs = []string{ModelChannelProtocolOpenAI, ModelChannelProtocolGemini, ModelChannelProtocolGrok2API, ModelChannelProtocolMiniMax, ModelChannelProtocolAPIMart, ModelChannelProtocolMiMo, ModelChannelProtocolAutoDL, ModelChannelProtocolArk, ModelChannelProtocolTokenDance, ModelChannelProtocolUCloud}
 
 func init() {
 	compatible := modelProtocolAdapter{
@@ -59,11 +59,42 @@ func init() {
 	minimax.buildURL = func(channel model.ModelChannel, path string) string {
 		return normalizeModelChannelBaseURL(channel.BaseURL) + path
 	}
-	minimax.models = func(model.ModelChannel) ([]string, error) { return MiniMaxModels(), nil }
-	minimax.testModel = func(model.ModelChannel, string) (string, error) {
+	minimax.models = func(channel model.ModelChannel) ([]string, error) {
+		models := MiniMaxModels()
+		if isMiniMaxOfficialChannel(channel) {
+			models = append(models, miniMaxImageModels[:]...)
+		} else if isMiniMaxMetasoChannel(channel) {
+			models = append(models, miniMaxImageModels[0])
+		}
+		return models, nil
+	}
+	minimax.testModel = func(channel model.ModelChannel, modelName string) (string, error) {
+		if IsMiniMaxOfficialImageChannel(channel, modelName) {
+			return "MiniMax 官方图片模型配置格式已通过，请在图片创作台验证实际生成。", nil
+		}
+		if IsMiniMaxMetasoImageChannel(channel, modelName) {
+			return "请在图片创作台测试秘塔 H3 Image。", nil
+		}
+		if IsMiniMaxTTSModelName(modelName) {
+			return "MiniMax TTS 模型配置格式已通过。后台不会执行付费语音生成，请在画布中验证实际生成。", nil
+		}
 		return "MiniMax-H3 是异步视频模型，请在视频创作台测试生成。", nil
 	}
 	modelProtocolRegistry[ModelChannelProtocolMiniMax] = minimax
+
+	ucloud := compatible
+	ucloud.buildURL = minimax.buildURL
+	ucloud.models = func(model.ModelChannel) ([]string, error) {
+		return []string{"MiniMax-H3", "minimax-h3-lite", "Qwen-Image-2.1", "MiniMax-H3-Image", "indextts2.5", "indextts2"}, nil
+	}
+	ucloud.testModel = func(channel model.ModelChannel, _ string) (string, error) {
+		_, err := ucloudRequest(context.Background(), channel, "/minimax/v2/query/point_packages", nil)
+		if err != nil {
+			return "", err
+		}
+		return "UCloud 连接及鉴权通过", nil
+	}
+	modelProtocolRegistry[ModelChannelProtocolUCloud] = ucloud
 
 	mimo := compatible
 	mimo.models = func(model.ModelChannel) ([]string, error) {
@@ -74,13 +105,6 @@ func init() {
 	mimo.testModel = testMiMoTTSChannelModel
 	modelProtocolRegistry[ModelChannelProtocolMiMo] = mimo
 
-	kie := compatible
-	kie.models = func(model.ModelChannel) ([]string, error) {
-		result := kieMarketModels()
-		sort.Strings(result)
-		return result, nil
-	}
-	modelProtocolRegistry[ModelChannelProtocolKIE] = kie
 	autodl := compatible
 	autodl.buildURL = func(channel model.ModelChannel, path string) string {
 		return BuildAutoDLURL(channel.BaseURL, path)
@@ -117,15 +141,16 @@ func init() {
 
 // 发现模型、配置测试与生成的命中规则不同，分别保留原有优先级。
 var modelDiscoveryRules = []modelProtocolRule{
+	{ModelChannelProtocolUCloud, func(channel model.ModelChannel, _ string) bool { return IsUCloudChannel(channel) }},
 	{ModelChannelProtocolAutoDL, func(channel model.ModelChannel, _ string) bool { return IsAutoDLChannel(channel) }},
 	{ModelChannelProtocolGemini, func(channel model.ModelChannel, _ string) bool { return IsGeminiChannel(channel) }},
 	{ModelChannelProtocolMiniMax, func(channel model.ModelChannel, _ string) bool { return IsMiniMaxChannel(channel) }},
 	{ModelChannelProtocolMiMo, func(channel model.ModelChannel, _ string) bool { return IsMiMoChannel(channel) }},
 	{ModelChannelProtocolArk, func(channel model.ModelChannel, _ string) bool { return IsArkChannel(channel) }},
-	{ModelChannelProtocolKIE, func(channel model.ModelChannel, _ string) bool { return isKIEAdminChannel(channel) }},
 }
 
 var modelConfigTestRules = []modelProtocolRule{
+	{ModelChannelProtocolUCloud, func(channel model.ModelChannel, _ string) bool { return IsUCloudChannel(channel) }},
 	{ModelChannelProtocolAutoDL, func(channel model.ModelChannel, _ string) bool { return IsAutoDLChannel(channel) }},
 	{ModelChannelProtocolMiniMax, func(channel model.ModelChannel, _ string) bool { return IsMiniMaxChannel(channel) }},
 	{ModelChannelProtocolArk, func(channel model.ModelChannel, _ string) bool { return IsArkChannel(channel) }},

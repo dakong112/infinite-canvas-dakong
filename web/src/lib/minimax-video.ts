@@ -1,8 +1,9 @@
+import { miniMaxTtsModels } from "@/lib/minimax-tts";
 import { normalizeSeedanceRatio } from "@/lib/seedance-video";
 import { channelProtocolForConfig, type AiConfig } from "@/stores/use-config-store";
 
 export const MINIMAX_CHANNEL_PROTOCOL = "minimax" as const;
-export const miniMaxModels = ["MiniMax-H3"] as const;
+export const miniMaxModels = ["MiniMax-H3", ...miniMaxTtsModels] as const;
 
 export function isMiniMaxChannel(channel?: { protocol?: string }) {
     return channel?.protocol === MINIMAX_CHANNEL_PROTOCOL;
@@ -16,7 +17,7 @@ export function isMiniMaxH3Config(config: AiConfig, modelName: string) {
 
 export function normalizeMiniMaxH3Resolution(value: string) {
     const resolution = value.trim().toLowerCase().replace(/p$/, "");
-    return ["1080", "2k", "4k"].includes(resolution) ? "2K" : "768P";
+    return ["480", "1080"].includes(resolution) ? `${resolution}P` : ["2k", "4k"].includes(resolution) ? "2K" : "768P";
 }
 
 export function normalizeMiniMaxH3Duration(value: string) {
