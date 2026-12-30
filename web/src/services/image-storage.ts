@@ -458,8 +458,6 @@ export async function resolveImageUrl(storageKey?: string, fallback = "") {
         if (cachedUrl) return cachedUrl.startsWith("/api/files/") ? objectUrls.get(storageKey) ?? cachedUrl : cachedUrl;
         const { getStorageObjectInfo } = await import("@/services/api/storage");
         const info = await getStorageObjectInfo(id).catch(() => null);
-        const localUrl = !info?.publicUrl && await resolveLocalImageUrl(storageKey).catch(() => "");
-        if (localUrl) return localUrl;
         if (!info) return fallback;
         const provider = loadUserStorageProvider();
         if (info.direct && provider?.type === "webdav") {
